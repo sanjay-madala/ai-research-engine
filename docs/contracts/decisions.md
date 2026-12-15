@@ -1,0 +1,28 @@
+# Slice 1 decisions
+
+Intake answers and controller rulings. Every implementer reads this file; only
+the orchestrator edits it.
+
+## Intake answers (user)
+
+| Question | Answer |
+|---|---|
+| Scope depth | First vertical slice (spec §18.1 five-day slice) |
+| Stack | Follow spec §14: React+TS, FastAPI+Pydantic, PostgreSQL+pgvector, S3-compatible artefacts, OTel |
+| Swarm size | 4 implementers |
+| Corpus data | Fixtures first; adapters built to the §4.1 contracts; live fetch behind a flag |
+
+## Rulings
+
+| # | Ruling | Why | Cost if wrong |
+|---|---|---|---|
+| R1 | No git worktrees. Parallel agents share one tree with strict, disjoint directory ownership and frozen contracts. | Task-tool subagents share one filesystem; worktrees add merge overhead the contracts already prevent. | Two agents edit one file: detected at integration, rework one slice. |
+| R2 | One Postgres instance, one database per slice (`secondlook_a` … `secondlook_d`, `secondlook_test`). | Parallel migrations and tests never collide. | Shared DB would serialize the swarm and corrupt each other's tests. |
+| R3 | Artefact store: local filesystem adapter for dev/tests, S3 adapter verified with moto. MinIO is not pullable in this environment. | Same protocol, no server dependency. | If S3 semantics differ, the moto tests miss them; recheck against a real bucket at deployment. |
+| R4 | Dev auth is a dependency reading `X-Actor` and `X-Role` headers with role checks per operation; real login is deferred. | The slice exercises role enforcement without an identity provider. | A login slice must later replace the dependency, not the checks. |
+| R5 | Deferred API endpoints are documented as out of scope, never stubbed with placeholder responses. | Working code or an honest scope statement. | Callers may expect endpoints that do not exist; the contract doc says which. |
+| R6 | No real LLM calls in the slice. Model tasks run behind a `ModelCaller` protocol with a deterministic fixture implementation; the model gateway is out of scope. | Reproducible tests and no budget spend. | Real-model behaviour is unverified until the gateway slice. |
+| R7 | Parser input in the slice is text/markdown fixtures through a `DocumentParser` protocol; PDF/GROBID parsing is deferred. | GROBID is heavy; the pipeline contract is what the slice proves. | PDF-specific extraction defects surface later. |
+| R8 | ORM: SQLAlchemy 2.0 async + Alembic migrations. Pydantic models from `app/domain/types.py` are stored as JSONB payloads with indexed envelope columns (`id`, `project_id`, `revision`, `created_at`, plus per-table unique keys). | One generic repository implementation; schema evolves without migrations per field. | Querying inside payloads needs expression indexes later. |
+| R9 | `app/api/router.py`, `app/domain/*`, `app/shared/*`, `app/store/base.py`, `tests/support/*` are orchestrator-owned and frozen for implementers. | Prevents contract drift mid-wave. | An agent blocked on a contract reports NEEDS_CONTEXT instead of guessing. |
+| R10 | UI verification in this slice is vitest + Testing Library with a mocked fetch layer; Playwright E2E is deferred to the next slice. | No deployed server in wave 2; component behaviour is testable. | Browser-level regressions unverified until E2E lands. |

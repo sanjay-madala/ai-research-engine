@@ -1,0 +1,14 @@
+services:
+  db:
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: secondlook
+      POSTGRES_PASSWORD: secondlook
+      POSTGRES_DB: secondlook
+    ports:
+      - "54329:5432"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U secondlook"]
+      interval: 2s
+      timeout: 2s
+      retries: 30
