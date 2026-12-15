@@ -190,6 +190,9 @@ class HuggingFaceSeedAdapter(BaseAdapter):
                 "domain": data["domain"],
                 "review_ids": [review["review_id"] for review in data["reviews"]],
                 "ratings": [review["rating"] for review in data["reviews"]],
+                "code_available": any(
+                    code.forum_id == raw.external_id for code in self.manifest().code_files
+                ),
             },
         )
 

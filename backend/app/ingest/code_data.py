@@ -149,6 +149,7 @@ class CodeDataAdapter(BaseAdapter):
             verified=verdict.verified,
             fields={
                 "claimed_association": record.claimed_association,
+                "code_available": True,
                 "commit": record.commit,
                 "release_date": record.release_date.isoformat() if record.release_date else None,
                 "license": record.license,
