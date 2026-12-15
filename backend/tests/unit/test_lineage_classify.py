@@ -109,3 +109,9 @@ def test_claim_type_is_part_of_the_field_difference() -> None:
     difference = classify_claim_pair(earlier, later)
     assert difference.status == VersionClaimStatus.CORRECTED
     assert any(d.field == "claim_type" for d in difference.field_differences)
+
+
+def test_missing_sample_size_is_not_treated_as_unchanged() -> None:
+    earlier = _claim("Accuracy improves on 3 datasets.")
+    later = _claim("Accuracy improves on ImageNet.")
+    assert classify_claim_pair(earlier, later).status == VersionClaimStatus.UNCERTAIN

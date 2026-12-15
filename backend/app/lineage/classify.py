@@ -183,10 +183,11 @@ def _markers(text: str) -> set[str]:
     return {token for token in _normalize(text).split() if token in _NARROW_MARKERS | _EXTEND_MARKERS}
 
 
-def _sample_delta(earlier: ClaimView, later: ClaimView) -> int:
+def _sample_delta(earlier: ClaimView, later: ClaimView) -> int | None:
+    """None when a sample count is missing on either side: unknown is not unchanged."""
     old, new = sum(_sample_counts(earlier.text)), sum(_sample_counts(later.text))
     if not old or not new or old == new:
-        return 0
+        return None
     return 1 if new > old else -1
 
 
@@ -220,9 +221,9 @@ def classify_claim_pair(earlier: ClaimView, later: ClaimView) -> ClaimDifference
         return result(VersionClaimStatus.CONTRADICTED, "the claim's direction was reversed")
 
     sample = _sample_delta(earlier, later)
-    if sample > 0:
+    if sample is not None and sample > 0:
         return result(VersionClaimStatus.EXTENDED, "the evaluated sample grew")
-    if sample < 0:
+    if sample is not None and sample < 0:
         return result(VersionClaimStatus.NARROWED, "the evaluated sample shrank")
 
     old_markers, new_markers = _markers(earlier.text), _markers(later.text)
@@ -230,6 +231,15 @@ def classify_claim_pair(earlier: ClaimView, later: ClaimView) -> ClaimDifference
     extend_added = bool((new_markers & _EXTEND_MARKERS) - old_markers)
     if narrow_added and extend_added:
         return result(VersionClaimStatus.UNCERTAIN, "the revision both narrows and extends the claim")
+    if (
+        any(d.field == "numbers" and d.kind == "removed" for d in differences)
+        and not narrow_added
+        and not extend_added
+    ):
+        return result(
+            VersionClaimStatus.UNCERTAIN,
+            "a reported value disappeared; the direction of the change is unknown",
+        )
     if _corrects(earlier, later, differences):
         return result(VersionClaimStatus.CORRECTED, "a reported value or field was corrected")
     if narrow_added:

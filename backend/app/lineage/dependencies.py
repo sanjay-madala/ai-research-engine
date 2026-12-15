@@ -102,12 +102,13 @@ def reverse_dependencies(
 def _independent_alternatives(
     relations: Sequence[Relation], node_id: uuid.UUID, excluded: set[uuid.UUID]
 ) -> tuple[uuid.UUID, ...]:
+    """Established support only: a proposed or disputed link is not an alternative."""
     found = {
         relation.id
         for relation in relations
         if relation.predicate in _SUPPORT_PREDICATES
         and relation.object_id == node_id
-        and relation.status != RelationStatus.REJECTED
+        and relation.status == RelationStatus.VERIFIED
         and relation.subject_id not in excluded
     }
     return tuple(sorted(found, key=str))

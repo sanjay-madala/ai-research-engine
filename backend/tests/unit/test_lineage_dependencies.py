@@ -57,7 +57,9 @@ def test_transitive_traversal_visits_each_node_once() -> None:
 
 def test_independent_alternative_support_is_retained_at16() -> None:
     source, dependant, independent = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
-    alternative = _relation(independent, RelationPredicate.PROPOSES, dependant)
+    alternative = _relation(
+        independent, RelationPredicate.PROPOSES, dependant, RelationStatus.VERIFIED
+    )
     relations = [
         _relation(dependant, RelationPredicate.DEPENDS_ON, source),
         alternative,
@@ -110,3 +112,14 @@ def test_no_dependants_returns_an_empty_report() -> None:
     assert report.reopened == ()
     assert report.retained == ()
     assert report.changed_ids == (source,)
+
+
+def test_proposed_support_is_not_an_established_alternative() -> None:
+    source, dependant, other = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    relations = [
+        _relation(dependant, RelationPredicate.DEPENDS_ON, source),
+        _relation(other, RelationPredicate.PROPOSES, dependant),
+    ]
+    report = propagate_correction(relations, {source})
+    assert [decision.node_id for decision in report.reopened] == [dependant]
+    assert report.retained == ()
