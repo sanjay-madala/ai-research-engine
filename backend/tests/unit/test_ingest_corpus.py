@@ -4,8 +4,9 @@ from pathlib import Path
 
 import pytest
 
+from app.domain.types import RightsDecision, RightsUse
 from app.ingest.adapter import Adapter
-from app.ingest.corpus import FixtureCorpus, UnknownSourceError
+from app.ingest.corpus import FixtureCorpus, UnknownSourceError, compute_source_digest
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "corpus"
 
@@ -48,6 +49,31 @@ def test_every_source_yields_a_structural_adapter() -> None:
         assert adapter.source_id == source_id
 
 
+def test_adapters_carry_the_source_rights_matrix() -> None:
+    corpus = _corpus()
+
+    records = corpus.adapter_for("hf_seed").rights_for("any-artefact-id")
+    decisions = {record.use: record.decision for record in records}
+
+    assert decisions[RightsUse.METADATA_INDEXING] is RightsDecision.ALLOWED
+    assert decisions[RightsUse.LOCAL_STORAGE] is RightsDecision.ALLOWED
+    assert decisions[RightsUse.EXTERNAL_MODEL_TRANSFER] is RightsDecision.DENIED
+
+
+def test_manual_source_has_no_static_rights_matrix() -> None:
+    corpus = _corpus()
+
+    assert corpus.rights_matrix("manual").records("manual") == ()
+
+
+async def test_openalex_adapter_uses_the_recorded_query() -> None:
+    adapter = _corpus().adapter_for("openalex")
+
+    await adapter.discover()
+
+    assert adapter.last_retrieval().query == "sparse routing"
+
+
 def test_unknown_source_is_reported() -> None:
     corpus = _corpus()
 
@@ -62,3 +88,12 @@ def test_manifest_digest_is_the_source_digest() -> None:
 
     assert corpus.manifest_digest("hf_seed") == corpus.entry("hf_seed").manifest_digest
     assert len(corpus.manifest_digest("hf_seed")) == 64
+
+
+def test_source_digest_is_sensitive_to_file_names(tmp_path: Path) -> None:
+    (tmp_path / "a.json").write_text("same bytes")
+    before = compute_source_digest(tmp_path)
+
+    (tmp_path / "a.json").rename(tmp_path / "b.json")
+
+    assert compute_source_digest(tmp_path) != before

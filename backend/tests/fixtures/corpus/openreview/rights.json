@@ -1,0 +1,12 @@
+{
+  "artefact": "openreview",
+  "records": [
+    {"use": "metadata_indexing", "decision": "allowed", "basis": "OpenReview terms permit metadata indexing", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "local_storage", "decision": "allowed", "basis": "public notes may be retained locally", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "model_processing", "decision": "unknown", "basis": "article and comment terms differ per venue", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "external_model_transfer", "decision": "unknown", "basis": "no venue-level permission recorded", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "execution", "decision": "denied", "basis": "no code execution permission", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "excerpting", "decision": "unknown", "basis": "readability terms differ from article terms", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "redistribution", "decision": "denied", "basis": "notes are not redistributable wholesale", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"}
+  ]
+}

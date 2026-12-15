@@ -6,7 +6,12 @@ import pytest
 
 from app.domain.types import DecisionCategory
 from app.ingest.hf_seed import HuggingFaceSeedAdapter
-from app.ingest.retry import ManifestMismatchError, SourceIntegrityError, VersionUnavailableError
+from app.ingest.retry import (
+    ManifestMismatchError,
+    PermissionDeniedError,
+    SourceIntegrityError,
+    VersionUnavailableError,
+)
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "corpus" / "hf_seed"
 
@@ -113,7 +118,7 @@ async def test_code_downloads_are_deferred_until_selection() -> None:
     adapter = _adapter()
 
     assert adapter.pending_code_downloads() == ("paper-1001", "paper-1002")
-    with pytest.raises(PermissionError):
+    with pytest.raises(PermissionDeniedError):
         await adapter.fetch_code("paper-1001")
 
     adapter.select(("paper-1001",))

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from app.domain.types import DecisionCategory
-from app.ingest.corpus import StratifiedFixture, load_stratified_fixture
+from app.ingest.corpus import FixtureRecord, StratifiedFixture, load_stratified_fixture
 
 BACKEND = Path(__file__).resolve().parents[2]
 FIXTURE_PATH = BACKEND / "tests" / "fixtures" / "corpus" / "stratified_fixture.json"
@@ -67,12 +67,13 @@ def test_has_a_rejection_with_missing_review(fixture: StratifiedFixture) -> None
 
 
 def test_has_a_contradictory_review_pair(fixture: StratifiedFixture) -> None:
-    stances: dict[str, set[str]] = {}
-    for record in fixture.records:
+    def pair_inside_one_record(record: FixtureRecord) -> bool:
+        stances: dict[str, set[str]] = {}
         for review in record.reviews:
             stances.setdefault(review.claim, set()).add(review.stance)
+        return any({"positive", "negative"} <= found for found in stances.values())
 
-    assert any({"positive", "negative"} <= found for found in stances.values())
+    assert any(pair_inside_one_record(record) for record in fixture.records)
 
 
 def test_has_a_multi_revision_version_family(fixture: StratifiedFixture) -> None:

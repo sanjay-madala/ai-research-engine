@@ -10,11 +10,23 @@ from __future__ import annotations
 
 import hashlib
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.domain.types import DecisionCategory, DecisionLabelSource, RightsDecision, utc_now
+from app.ingest.rights_matrix import RightsMatrix
+from app.shared.rights import RightsRecord
+
+
+def payload_files(root: Path, pattern: str = "*.json") -> list[Path]:
+    """Recorded payload files, excluding the rights declaration."""
+    return [
+        path
+        for path in sorted(root.glob(pattern))
+        if path.is_file() and path.name != "rights.json"
+    ]
 
 
 class RawRecord(BaseModel):
@@ -115,7 +127,7 @@ class BaseAdapter:
         self,
         *,
         checkpoints: CheckpointStore | None = None,
-        rights: object | None = None,
+        rights: RightsMatrix | None = None,
     ) -> None:
         self._checkpoints: CheckpointStore = (
             checkpoints if checkpoints is not None else InMemoryCheckpointStore()
@@ -159,11 +171,17 @@ class BaseAdapter:
         checkpoint = self._checkpoints.get(self.source_name)
         return checkpoint.cursor if checkpoint is not None else None
 
+    def rights_for(self, artefact_id: str) -> tuple[RightsRecord, ...]:
+        if self._rights is None:
+            return ()
+        return self._rights.records(self.source_name)
+
     def checkpoint(self) -> Checkpoint:
-        rights_status = RightsDecision.UNKNOWN
-        status = getattr(self._rights, "status", None)
-        if callable(status):
-            rights_status = status(self.source_name)
+        rights_status = (
+            self._rights.status(self.source_name)
+            if self._rights is not None
+            else RightsDecision.UNKNOWN
+        )
         checkpoint = Checkpoint(
             adapter=self.source_name,
             source_id=self.source_id,
@@ -206,3 +224,8 @@ class ReplyLister(Protocol):
 @runtime_checkable
 class VersionLister(Protocol):
     def available_versions(self, external_id: str) -> list[str]: ...
+
+
+@runtime_checkable
+class RightsProvider(Protocol):
+    def rights_for(self, artefact_id: str) -> tuple[RightsRecord, ...]: ...

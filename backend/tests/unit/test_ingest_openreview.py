@@ -97,6 +97,16 @@ async def test_version_resolution_is_exact() -> None:
         await adapter.fetch_version("F1", "does-not-exist")
 
 
+async def test_venue_year_is_derived_from_venue_id() -> None:
+    adapter = _adapter()
+
+    v1 = await adapter.normalize(await adapter.fetch_metadata("F1"))
+    v2 = await adapter.normalize(await adapter.fetch_metadata("S2"))
+
+    assert v1.year == 2018
+    assert v2.year == 2024
+
+
 async def test_discover_lists_forums_and_checkpoint_records_times() -> None:
     adapter = _adapter()
 

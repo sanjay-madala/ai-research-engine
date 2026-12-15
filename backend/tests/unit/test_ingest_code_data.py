@@ -71,6 +71,20 @@ async def test_normalize_records_every_required_field() -> None:
     assert normalized.fields["claimed_association"] == "10.1234/abc"
 
 
+async def test_code_availability_requires_a_verified_association() -> None:
+    adapter = _adapter()
+
+    verified = await adapter.normalize(
+        await adapter.fetch_metadata("https://github.com/example/sparse-routing")
+    )
+    unverified = await adapter.normalize(
+        await adapter.fetch_metadata("https://github.com/example/unrelated")
+    )
+
+    assert verified.fields["code_available"] is True
+    assert unverified.fields["code_available"] is False
+
+
 async def test_version_resolution_is_exact() -> None:
     adapter = _adapter()
 

@@ -20,8 +20,10 @@ from app.ingest.adapter import (
     DiscoveryPage,
     NormalizedRecord,
     RawRecord,
+    payload_files,
 )
 from app.ingest.retry import VersionUnavailableError
+from app.ingest.rights_matrix import RightsMatrix
 
 
 class DependencyLock(BaseModel):
@@ -63,7 +65,7 @@ class CodeDataAdapter(BaseAdapter):
         root: Path,
         *,
         checkpoints: CheckpointStore | None = None,
-        rights: object | None = None,
+        rights: RightsMatrix | None = None,
     ) -> None:
         super().__init__(checkpoints=checkpoints, rights=rights)
         self._root = root
@@ -71,7 +73,7 @@ class CodeDataAdapter(BaseAdapter):
     def records(self) -> list[CodeDataRecord]:
         return [
             CodeDataRecord.model_validate_json(path.read_bytes())
-            for path in sorted(self._root.glob("*.json"))
+            for path in payload_files(self._root)
         ]
 
     def record(self, upstream_url: str) -> CodeDataRecord:
@@ -108,7 +110,7 @@ class CodeDataAdapter(BaseAdapter):
 
     async def discover(self, cursor: str | None = None) -> DiscoveryPage:
         records = self.records()
-        payload = b"".join(path.read_bytes() for path in sorted(self._root.glob("*.json")))
+        payload = b"".join(path.read_bytes() for path in payload_files(self._root))
         self._record_fetch(payload, self.payload_digest)
         self._cursor = None
         return DiscoveryPage(
@@ -149,7 +151,7 @@ class CodeDataAdapter(BaseAdapter):
             verified=verdict.verified,
             fields={
                 "claimed_association": record.claimed_association,
-                "code_available": True,
+                "code_available": verdict.verified,
                 "commit": record.commit,
                 "release_date": record.release_date.isoformat() if record.release_date else None,
                 "license": record.license,

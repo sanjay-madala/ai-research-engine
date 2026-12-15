@@ -1,0 +1,12 @@
+{
+  "artefact": "arxiv",
+  "records": [
+    {"use": "metadata_indexing", "decision": "allowed", "basis": "arXiv API metadata is public", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "local_storage", "decision": "allowed", "basis": "public preprints may be retained locally", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "model_processing", "decision": "unknown", "basis": "paper licences vary per submission", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "external_model_transfer", "decision": "unknown", "basis": "paper licences vary per submission", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "execution", "decision": "unknown", "basis": "no code artefacts in this source", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "excerpting", "decision": "unknown", "basis": "paper licences vary per submission", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "redistribution", "decision": "unknown", "basis": "paper licences vary per submission", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"}
+  ]
+}

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
@@ -24,8 +25,17 @@ from app.ingest.adapter import (
 )
 from app.ingest.coverage import normalize_decision
 from app.ingest.retry import VersionUnavailableError
+from app.ingest.rights_matrix import RightsMatrix
 
 PAGE_SIZE = 10
+VENUE_YEAR = re.compile(r"(?:^|/)((?:19|20)\d{2})(?:/|$)")
+
+
+def venue_year(venue_id: str | None) -> int | None:
+    if not venue_id:
+        return None
+    match = VENUE_YEAR.search(venue_id)
+    return int(match.group(1)) if match else None
 
 
 def _as_utc(milliseconds: float | None) -> datetime | None:
@@ -44,7 +54,7 @@ class OpenReviewAdapter(BaseAdapter):
         root: Path,
         *,
         checkpoints: CheckpointStore | None = None,
-        rights: object | None = None,
+        rights: RightsMatrix | None = None,
     ) -> None:
         super().__init__(checkpoints=checkpoints, rights=rights)
         self._root = root
@@ -216,6 +226,7 @@ class OpenReviewAdapter(BaseAdapter):
             normalized_decision=normalized_decision,
             label_source=label_source,
             venue=str(venue_string) if venue_string is not None else None,
+            year=venue_year(self._invitation(note)),
             url=raw.url,
             fields={
                 "api_generation": generation,

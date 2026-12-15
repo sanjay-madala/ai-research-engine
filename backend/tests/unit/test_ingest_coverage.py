@@ -1,10 +1,19 @@
 from __future__ import annotations
 
+import uuid
+
 import pytest
 
-from app.domain.types import DecisionCategory, DecisionLabelSource
+from app.domain.types import (
+    DecisionCategory,
+    DecisionLabelSource,
+    Provenance,
+    SourceVersionState,
+    Version,
+)
 from app.ingest.coverage import (
     IntakeRecord,
+    benchmark_eligible,
     build_coverage_report,
     normalize_decision,
     primary_rejection_cohort,
@@ -110,3 +119,24 @@ def test_empty_intake_is_valid() -> None:
     assert report.intake == 0
     assert report.dispositions == {}
     report.validate()
+
+
+def _version(state: SourceVersionState, revision: str) -> Version:
+    return Version(
+        project_id=uuid.uuid4(),
+        actor="curator",
+        provenance=Provenance(source="fixture"),
+        work_id=uuid.uuid4(),
+        source="hf_seed",
+        external_id="paper-1",
+        source_revision=revision,
+        digest="a" * 64,
+        state=state,
+    )
+
+
+def test_benchmark_eligible_keeps_only_verified_versions() -> None:
+    verified = _version(SourceVersionState.VERIFIED, "v1")
+    quarantined = _version(SourceVersionState.QUARANTINED, "v2")
+
+    assert benchmark_eligible([quarantined, verified]) == [verified]

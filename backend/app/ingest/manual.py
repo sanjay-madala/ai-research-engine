@@ -22,8 +22,10 @@ from app.ingest.adapter import (
     DiscoveryPage,
     NormalizedRecord,
     RawRecord,
+    payload_files,
 )
 from app.ingest.retry import VersionUnavailableError
+from app.ingest.rights_matrix import RightsMatrix
 from app.shared.rights import RightsRecord, require_right
 
 
@@ -34,6 +36,7 @@ class ManualImport(BaseModel):
     attribution: str = Field(min_length=1)
     source: str = Field(min_length=1)
     availability_date: date
+    rights_checked_at: datetime | None = None
     verified: bool = False
     permitted_uses: tuple[RightsUse, ...] = ()
     unpermitted_uses: tuple[RightsUse, ...] = ()
@@ -68,7 +71,7 @@ class ManualImportAdapter(BaseAdapter):
         root: Path,
         *,
         checkpoints: CheckpointStore | None = None,
-        rights: object | None = None,
+        rights: RightsMatrix | None = None,
     ) -> None:
         super().__init__(checkpoints=checkpoints, rights=rights)
         self._root = root
@@ -76,7 +79,7 @@ class ManualImportAdapter(BaseAdapter):
     def records(self) -> list[ManualImport]:
         return [
             ManualImport.model_validate_json(path.read_bytes())
-            for path in sorted(self._root.glob("*.json"))
+            for path in payload_files(self._root)
         ]
 
     def record(self, identifier: str) -> ManualImport:
@@ -85,8 +88,11 @@ class ManualImportAdapter(BaseAdapter):
                 return record
         raise VersionUnavailableError(f"no manual import {identifier}")
 
-    def rights_for(self, record: ManualImport) -> tuple[RightsRecord, ...]:
-        checked_at = datetime.combine(record.availability_date, time.min, tzinfo=UTC)
+    def rights_for(self, artefact_id: str) -> tuple[RightsRecord, ...]:
+        record = self.record(artefact_id)
+        checked_at = record.rights_checked_at or datetime.combine(
+            record.availability_date, time.min, tzinfo=UTC
+        )
         records: list[RightsRecord] = []
         for use in RightsUse:
             if use in record.permitted_uses:
@@ -106,12 +112,12 @@ class ManualImportAdapter(BaseAdapter):
             )
         return tuple(records)
 
-    def check_right(self, record: ManualImport, use: RightsUse) -> None:
-        require_right(self.rights_for(record), use)
+    def check_right(self, artefact_id: str, use: RightsUse) -> None:
+        require_right(self.rights_for(artefact_id), use)
 
     async def discover(self, cursor: str | None = None) -> DiscoveryPage:
         records = self.records()
-        payload = b"".join(path.read_bytes() for path in sorted(self._root.glob("*.json")))
+        payload = b"".join(path.read_bytes() for path in payload_files(self._root))
         self._record_fetch(payload, self.payload_digest)
         self._cursor = None
         return DiscoveryPage(

@@ -7,9 +7,44 @@ other artefacts keep working.
 
 from __future__ import annotations
 
+from datetime import datetime
+
+from pydantic import BaseModel, Field
+
 from app.domain.errors import RightsDenied
 from app.domain.types import RightsDecision, RightsUse
 from app.shared.rights import RightsRecord, require_right
+
+
+class RightsDeclarationEntry(BaseModel):
+    use: RightsUse
+    decision: RightsDecision
+    basis: str = Field(min_length=1)
+    checked_at: datetime
+    responsible_role: str = Field(min_length=1)
+
+
+class RightsDeclaration(BaseModel):
+    artefact: str = Field(min_length=1)
+    records: tuple[RightsDeclarationEntry, ...] = ()
+
+
+def decision_for(records: tuple[RightsRecord, ...], use: RightsUse) -> RightsDecision:
+    for record in records:
+        if record.use == use:
+            return record.decision
+    return RightsDecision.UNKNOWN
+
+
+def aggregate_status(
+    records: tuple[RightsRecord, ...], uses: tuple[RightsUse, ...]
+) -> RightsDecision:
+    decisions = {decision_for(records, use) for use in uses}
+    if RightsDecision.DENIED in decisions:
+        return RightsDecision.DENIED
+    if RightsDecision.UNKNOWN in decisions:
+        return RightsDecision.UNKNOWN
+    return RightsDecision.ALLOWED
 
 
 class RightsMatrix:
@@ -26,18 +61,10 @@ class RightsMatrix:
         require_right(self.records(artefact_id), use)
 
     def decision(self, artefact_id: str, use: RightsUse) -> RightsDecision:
-        for record in self.records(artefact_id):
-            if record.use == use:
-                return record.decision
-        return RightsDecision.UNKNOWN
+        return decision_for(self.records(artefact_id), use)
 
     def status(self, artefact_id: str) -> RightsDecision:
-        decisions = {self.decision(artefact_id, use) for use in RightsUse}
-        if RightsDecision.DENIED in decisions:
-            return RightsDecision.DENIED
-        if RightsDecision.UNKNOWN in decisions:
-            return RightsDecision.UNKNOWN
-        return RightsDecision.ALLOWED
+        return aggregate_status(self.records(artefact_id), tuple(RightsUse))
 
     def filter_permitted(
         self, artefact_ids: list[str], use: RightsUse

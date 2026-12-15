@@ -21,7 +21,13 @@ from app.ingest.adapter import (
     RawRecord,
 )
 from app.ingest.coverage import normalize_decision
-from app.ingest.retry import ManifestMismatchError, SourceIntegrityError, VersionUnavailableError
+from app.ingest.retry import (
+    ManifestMismatchError,
+    PermissionDeniedError,
+    SourceIntegrityError,
+    VersionUnavailableError,
+)
+from app.ingest.rights_matrix import RightsMatrix
 
 PAGE_SIZE = 2
 
@@ -68,7 +74,7 @@ class HuggingFaceSeedAdapter(BaseAdapter):
         root: Path,
         *,
         checkpoints: CheckpointStore | None = None,
-        rights: object | None = None,
+        rights: RightsMatrix | None = None,
     ) -> None:
         super().__init__(checkpoints=checkpoints, rights=rights)
         self._root = root
@@ -209,7 +215,7 @@ class HuggingFaceSeedAdapter(BaseAdapter):
 
     async def fetch_code(self, forum_id: str) -> RawRecord:
         if forum_id not in self._selected:
-            raise PermissionError(
+            raise PermissionDeniedError(
                 f"code download for {forum_id} is deferred until the forum is selected"
             )
         card = self.manifest()

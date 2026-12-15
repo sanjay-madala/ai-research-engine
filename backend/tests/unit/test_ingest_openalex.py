@@ -62,6 +62,14 @@ def test_historical_view_drops_present_day_counts() -> None:
     assert historical.referenced_works == ("https://openalex.org/W1", "https://openalex.org/W2")
 
 
+async def test_query_matching_requires_every_token() -> None:
+    adapter = _adapter()
+
+    page = await adapter.discover(query="sparse protein")
+
+    assert page.external_ids == ()
+
+
 async def test_discover_records_query_and_retrieval_date() -> None:
     adapter = _adapter()
 

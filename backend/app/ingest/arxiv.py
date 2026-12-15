@@ -24,6 +24,7 @@ from app.ingest.adapter import (
     RawRecord,
 )
 from app.ingest.retry import VersionUnavailableError
+from app.ingest.rights_matrix import RightsMatrix
 
 ATOM = "{http://www.w3.org/2005/Atom}"
 IDENTIFIER = re.compile(r"^(?P<base>\d{4}\.\d{4,5})(?P<version>v\d+)?$")
@@ -59,7 +60,7 @@ class ArxivAdapter(BaseAdapter):
         root: Path,
         *,
         checkpoints: CheckpointStore | None = None,
-        rights: object | None = None,
+        rights: RightsMatrix | None = None,
     ) -> None:
         super().__init__(checkpoints=checkpoints, rights=rights)
         self._root = root

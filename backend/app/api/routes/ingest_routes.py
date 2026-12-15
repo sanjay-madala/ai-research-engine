@@ -1,15 +1,23 @@
-"""POST /imports and import status (spec sections 4.1, 15 and 18.1).
+"""POST /imports and import status (spec sections 4.1, 4.3, 15 and 18.1).
 
 Every mutation takes an ``Idempotency-Key``. A replay returns the stored
 response with no duplicate side effects; a duplicate import (same source and
 revision under a new key) creates no duplicate versions.
+
+Rights are enforced per artefact and per use: metadata indexing and local
+storage must be allowed before a record is stored. Unknown or denied blocks the
+affected artefact while permitted work continues. Fetch failures are retried
+(transient) or reconciled (non-retryable), and each discovery page commits a
+checkpoint that later imports resume from.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import uuid
+from functools import partial
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Request
@@ -17,29 +25,54 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
 from app.api.deps import get_actor, get_idempotency_key, get_role, get_store, require_role
-from app.domain.errors import Conflict, InvalidScientificInput
+from app.domain.errors import (
+    Conflict,
+    DomainError,
+    Forbidden,
+    InvalidScientificInput,
+    RightsDenied,
+    Throttled,
+)
 from app.domain.types import (
+    AuditEvent,
     ErrorEnvelope,
     LedgerEntry,
     Provenance,
+    RightsUse,
     Role,
     SourceVersionState,
     Submission,
     Version,
     Work,
 )
-from app.ingest.adapter import Adapter, VersionLister
+from app.ingest.adapter import (
+    Adapter,
+    InMemoryCheckpointStore,
+    RawRecord,
+    ReplyLister,
+    RightsProvider,
+    VersionLister,
+)
 from app.ingest.corpus import FixtureCorpus, UnknownSourceError
 from app.ingest.coverage import IntakeRecord, build_coverage_report
-from app.ingest.retry import SourceError
+from app.ingest.retry import (
+    PermissionDeniedError,
+    Sleep,
+    SourceError,
+    TransientSourceError,
+    retry_async,
+)
+from app.ingest.rights_matrix import aggregate_status
 from app.shared.idempotency import IdempotencyRecord
+from app.shared.rights import RightsRecord, require_right
 from app.store.base import Store
 
 router = APIRouter(tags=["imports"])
 
 IMPORT_ROLES = frozenset({Role.CURATOR, Role.RESEARCH_ENGINEER})
-IMPORT_RESERVATION_USD = 2.5
-IMPORT_RATE_VERSION = f"usd_per_import={IMPORT_RESERVATION_USD}"
+REQUIRED_IMPORT_USES = (RightsUse.METADATA_INDEXING, RightsUse.LOCAL_STORAGE)
+IMPORT_RATE_VERSION = "import-2026-v1"
+IMPORT_RATES_USD: dict[str, float] = {IMPORT_RATE_VERSION: 2.5}
 
 
 class ImportRequest(BaseModel):
@@ -57,8 +90,11 @@ class ReconciliationReport(BaseModel):
     works_created: int = 0
     versions_created: int = 0
     versions_skipped: int = 0
+    versions_quarantined: int = 0
+    metadata_persisted: int = 0
     excluded: dict[str, int] = Field(default_factory=dict)
     dispositions: dict[str, int] = Field(default_factory=dict)
+    rights: dict[str, int] = Field(default_factory=dict)
 
 
 class ImportAccepted(BaseModel):
@@ -97,11 +133,51 @@ def get_import_jobs(request: Request) -> ImportJobRegistry:
     return registry
 
 
+def get_sleep(request: Request) -> Sleep:
+    sleep: Sleep | None = getattr(request.app.state, "sleep", None)
+    return sleep if sleep is not None else asyncio.sleep
+
+
+def get_checkpoints(request: Request) -> dict[str, InMemoryCheckpointStore]:
+    registry: dict[str, InMemoryCheckpointStore] | None = getattr(
+        request.app.state, "checkpoints", None
+    )
+    if registry is None:
+        registry = {}
+        request.app.state.checkpoints = registry
+    return registry
+
+
+def _count(counts: dict[str, int], key: str) -> None:
+    counts[key] = counts.get(key, 0) + 1
+
+
 def _request_digest(project_id: uuid.UUID, body: ImportRequest) -> str:
     canonical = json.dumps(
         {"project_id": str(project_id), **body.model_dump()}, sort_keys=True
     ).encode()
     return hashlib.sha256(canonical).hexdigest()
+
+
+def _rights_json(records: tuple[RightsRecord, ...]) -> list[dict[str, str]]:
+    return [
+        {
+            "use": record.use.value,
+            "decision": record.decision.value,
+            "basis": record.basis,
+            "checked_at": record.checked_at.isoformat(),
+            "responsible_role": record.responsible_role,
+        }
+        for record in records
+    ]
+
+
+def _as_domain_error(exc: SourceError) -> DomainError:
+    if isinstance(exc, PermissionDeniedError):
+        return Forbidden("source_permission_denied", exc.message)
+    if isinstance(exc, TransientSourceError):
+        return Throttled("source_throttled", f"source kept failing after retries: {exc.message}")
+    return Conflict("source_unavailable", exc.message)
 
 
 async def _existing_version_keys(
@@ -128,11 +204,12 @@ async def _existing_works(store: Store, project_id: uuid.UUID) -> dict[str, Work
             return works
 
 
-async def _discovered_ids(adapter: Adapter) -> list[str]:
+async def _discovered_ids(adapter: Adapter, sleep: Sleep) -> list[str]:
     ids: list[str] = []
     cursor: str | None = None
     while True:
-        page = await adapter.discover(cursor)
+        page = await retry_async(partial(adapter.discover, cursor), sleep=sleep)
+        adapter.checkpoint()
         ids.extend(page.external_ids)
         if page.next_cursor is None:
             return ids
@@ -145,97 +222,209 @@ async def _run_import(
     project_id: uuid.UUID,
     actor: str,
     request: ImportRequest,
+    *,
+    correlation_id: uuid.UUID,
+    sleep: Sleep,
 ) -> ReconciliationReport:
     report = ReconciliationReport(
         source=request.source, revision=request.revision, policy=request.policy
     )
     existing_versions = await _existing_version_keys(store, project_id)
     works = await _existing_works(store, project_id)
+    discovered = await _discovered_ids(adapter, sleep)
     provenance = Provenance(
         source=f"import:{request.source}",
         source_version=request.revision,
         retrieved_at=adapter.retrieved_at,
+        extractor=f"{adapter.source_id}@{adapter.adapter_version}",
     )
     intake: list[IntakeRecord] = []
 
-    for external_id in await _discovered_ids(adapter):
-        if isinstance(adapter, VersionLister):
-            raws = [
-                await adapter.fetch_version(external_id, version)
-                for version in adapter.available_versions(external_id)
-            ]
-        else:
-            raws = [await adapter.fetch_metadata(external_id)]
-        for raw in raws:
-            try:
-                normalized = await adapter.normalize(raw)
-            except SourceError as exc:
-                report.excluded[exc.code] = report.excluded.get(exc.code, 0) + 1
-                continue
-            year = normalized.year
-            if year is None and normalized.public_time is not None:
-                year = normalized.public_time.year
-            intake.append(
-                IntakeRecord(
-                    record_id=f"{normalized.source}:{normalized.external_id}:{normalized.revision}",
-                    year=year or 0,
-                    domain=str(normalized.fields.get("domain", "unknown")),
-                    decision=normalized.normalized_decision,
-                    label_source=normalized.label_source,
-                    venue_verified=normalized.label_source.value == "venue_verified",
-                    has_code=bool(normalized.fields.get("code_available", False)),
-                )
-            )
-            identity = normalized.identity
-            if identity in existing_versions:
-                report.versions_skipped += 1
-                continue
+    async def process(raw: RawRecord) -> None:
+        try:
+            normalized = await adapter.normalize(raw)
+        except SourceError as exc:
+            _count(report.excluded, exc.code)
+            return
+        year = normalized.year
+        if year is None and normalized.public_time is not None:
+            year = normalized.public_time.year
 
-            canonical_id = f"{normalized.source}:{normalized.forum or normalized.external_id}"
-            work = works.get(canonical_id)
-            if work is None:
-                work = await store.works.create(
-                    Work(
-                        project_id=project_id,
-                        actor=actor,
-                        provenance=provenance,
-                        canonical_id=canonical_id,
-                        topic=normalized.fields.get("domain"),
+        rights_records = (
+            adapter.rights_for(raw.external_id) if isinstance(adapter, RightsProvider) else ()
+        )
+        rights_status = aggregate_status(rights_records, REQUIRED_IMPORT_USES)
+        _count(report.rights, rights_status.value)
+        blocked: list[str] = []
+        for use in REQUIRED_IMPORT_USES:
+            try:
+                require_right(rights_records, use)
+            except RightsDenied:
+                blocked.append(use.value)
+        exclusion_reason = f"rights_denied:{','.join(blocked)}" if blocked else None
+
+        intake.append(
+            IntakeRecord(
+                record_id=f"{normalized.source}:{normalized.external_id}:{normalized.revision}",
+                year=year or 0,
+                domain=str(normalized.fields.get("domain", "unknown")),
+                decision=normalized.normalized_decision,
+                label_source=normalized.label_source,
+                venue_verified=normalized.label_source.value == "venue_verified",
+                has_code=bool(normalized.fields.get("code_available", False)),
+                exclusion_reason=exclusion_reason,
+            )
+        )
+        if exclusion_reason is not None:
+            _count(report.excluded, exclusion_reason)
+            return
+
+        identity = normalized.identity
+        if identity in existing_versions:
+            report.versions_skipped += 1
+            return
+
+        canonical_id = f"{normalized.source}:{normalized.forum or normalized.external_id}"
+        work = works.get(canonical_id)
+        if work is None:
+            attribution = normalized.fields.get("attribution")
+            aliases = tuple(
+                dict.fromkeys(
+                    value
+                    for value in (normalized.url, normalized.fields.get("doi"))
+                    if isinstance(value, str) and value
+                )
+            )
+            topic = normalized.fields.get("domain")
+            work = await store.works.create(
+                Work(
+                    project_id=project_id,
+                    actor=actor,
+                    provenance=provenance,
+                    canonical_id=canonical_id,
+                    topic=str(topic) if topic else None,
+                    public_attribution=(
+                        str(attribution)
+                        if attribution
+                        else (", ".join(normalized.authors) or None)
+                    ),
+                    aliases=aliases,
+                )
+            )
+            works[canonical_id] = work
+            report.works_created += 1
+
+        state = (
+            SourceVersionState.VERIFIED
+            if normalized.verified
+            else SourceVersionState.QUARANTINED
+        )
+        version = Version(
+            project_id=project_id,
+            actor=actor,
+            provenance=provenance,
+            work_id=work.id,
+            source=normalized.source,
+            external_id=normalized.external_id,
+            source_revision=normalized.revision,
+            public_time=normalized.public_time,
+            digest=raw.payload_digest,
+            state=state,
+        )
+        raw_ref = await store.artifacts.put(raw.payload, raw.content_type)
+        metadata_ref = await store.artifacts.put(
+            json.dumps(
+                {
+                    "normalized": normalized.model_dump(mode="json"),
+                    "rights": _rights_json(rights_records),
+                    "adapter": {
+                        "source_id": adapter.source_id,
+                        "version": adapter.adapter_version,
+                    },
+                },
+                sort_keys=True,
+            ).encode(),
+            "application/json",
+        )
+        event = await store.audit.append(
+            AuditEvent(
+                project_id=project_id,
+                actor=actor,
+                provenance=provenance,
+                entity_type="version",
+                entity_id=version.id,
+                prior_revision=0,
+                operation="corpus.imported",
+                reason=json.dumps(
+                    {
+                        "raw_digest": raw_ref.digest,
+                        "metadata_digest": metadata_ref.digest,
+                        "rights_status": rights_status.value,
+                    },
+                    sort_keys=True,
+                ),
+                correlation_id=correlation_id,
+            )
+        )
+        version = version.model_copy(update={"rights_id": event.id})
+        await store.versions.create(version)
+        existing_versions.add(identity)
+        report.versions_created += 1
+        report.metadata_persisted += 1
+        if state is SourceVersionState.QUARANTINED:
+            report.versions_quarantined += 1
+        await store.submissions.create(
+            Submission(
+                project_id=project_id,
+                actor=actor,
+                provenance=provenance,
+                version_id=version.id,
+                venue=normalized.venue or request.source,
+                year=year or 0,
+                forum=normalized.forum,
+                original_decision=normalized.decision or "",
+                normalized_decision=normalized.normalized_decision,
+                label_source=normalized.label_source,
+                decision_note=normalized.venue,
+                decision_available=normalized.decision is not None,
+            )
+        )
+
+    for external_id in discovered:
+        if isinstance(adapter, VersionLister):
+            try:
+                versions = adapter.available_versions(external_id)
+            except SourceError as exc:
+                _count(report.excluded, exc.code)
+                versions = []
+            for revision in versions:
+                try:
+                    raw = await retry_async(
+                        partial(adapter.fetch_version, external_id, revision), sleep=sleep
                     )
+                except SourceError as exc:
+                    _count(report.excluded, exc.code)
+                    continue
+                await process(raw)
+        else:
+            try:
+                raw = await retry_async(
+                    partial(adapter.fetch_metadata, external_id), sleep=sleep
                 )
-                works[canonical_id] = work
-                report.works_created += 1
-            version = await store.versions.create(
-                Version(
-                    project_id=project_id,
-                    actor=actor,
-                    provenance=provenance,
-                    work_id=work.id,
-                    source=normalized.source,
-                    external_id=normalized.external_id,
-                    source_revision=normalized.revision,
-                    public_time=normalized.public_time,
-                    digest=raw.payload_digest,
-                    state=SourceVersionState.VERIFIED,
+            except SourceError as exc:
+                _count(report.excluded, exc.code)
+                continue
+            await process(raw)
+        if isinstance(adapter, ReplyLister):
+            try:
+                replies = await retry_async(
+                    partial(adapter.list_replies, external_id), sleep=sleep
                 )
-            )
-            existing_versions.add(identity)
-            report.versions_created += 1
-            await store.submissions.create(
-                Submission(
-                    project_id=project_id,
-                    actor=actor,
-                    provenance=provenance,
-                    version_id=version.id,
-                    venue=normalized.venue or request.source,
-                    year=year or 0,
-                    forum=normalized.forum,
-                    original_decision=normalized.decision or "",
-                    normalized_decision=normalized.normalized_decision,
-                    label_source=normalized.label_source,
-                    decision_available=normalized.decision is not None,
-                )
-            )
+            except SourceError as exc:
+                _count(report.excluded, exc.code)
+            else:
+                for raw in replies:
+                    await process(raw)
 
     report.intake = len(intake)
     report.dispositions = build_coverage_report(intake).dispositions
@@ -258,7 +447,7 @@ async def create_import(
     corpus = get_corpus(request)
     digest = _request_digest(project_id, body)
 
-    existing = store.idempotency.get(idempotency_key)
+    existing = await store.idempotency.get(project_id, idempotency_key)
     if existing is not None:
         if existing.request_digest != digest:
             raise Conflict(
@@ -270,7 +459,6 @@ async def create_import(
 
     try:
         entry = corpus.entry(body.source)
-        adapter = corpus.adapter_for(body.source)
     except UnknownSourceError as exc:
         raise InvalidScientificInput(
             "unknown_source", f"unknown source '{body.source}'", field="source"
@@ -287,8 +475,20 @@ async def create_import(
             f"source is pinned at revision {entry.revision}, not {body.revision}",
             field="revision",
         )
+    try:
+        corpus.verify(body.source)
+    except ValueError as exc:
+        raise InvalidScientificInput(
+            "manifest_mismatch", str(exc), field="manifest_digest"
+        ) from exc
 
+    checkpoints = get_checkpoints(request).setdefault(
+        body.source, InMemoryCheckpointStore()
+    )
+    adapter = corpus.adapter_for(body.source, checkpoints=checkpoints)
+    sleep = get_sleep(request)
     job_id = uuid.uuid4()
+    rate_usd = IMPORT_RATES_USD[IMPORT_RATE_VERSION]
     reservation = LedgerEntry(
         project_id=project_id,
         actor=actor,
@@ -297,20 +497,37 @@ async def create_import(
         currency="USD",
         resource="import",
         quantity=1.0,
-        rate_version=IMPORT_RATE_VERSION,
+        # The memory ledger reads the amount from the rate-version suffix; a real
+        # ledger resolves IMPORT_RATE_VERSION against its rate table.
+        rate_version=f"{IMPORT_RATE_VERSION}={rate_usd}",
         event_key=f"import:{idempotency_key}",
     )
     await store.ledger.reserve(reservation)
+    try:
+        reconciliation = await _run_import(
+            adapter,
+            store,
+            project_id,
+            actor,
+            body,
+            correlation_id=job_id,
+            sleep=sleep,
+        )
+    except BaseException as exc:
+        await store.ledger.release(reservation.reservation_id)
+        if isinstance(exc, SourceError):
+            raise _as_domain_error(exc) from exc
+        raise
 
-    reconciliation = await _run_import(adapter, store, project_id, actor, body)
     accepted = ImportAccepted(
         job_id=job_id,
         status_url=f"/v1/projects/{project_id}/imports/{job_id}",
-        reserved_usd=IMPORT_RESERVATION_USD,
+        reserved_usd=rate_usd,
         reconciliation=reconciliation,
     )
-    store.idempotency.put(
+    await store.idempotency.put(
         IdempotencyRecord(
+            project_id=project_id,
             key=idempotency_key,
             request_digest=digest,
             response=accepted.model_dump(mode="json"),
@@ -334,3 +551,16 @@ async def get_import(
         envelope = ErrorEnvelope(code="not_found", message=f"import job {job_id} not found")
         return JSONResponse(status_code=404, content=envelope.model_dump())
     return job
+
+
+__all__ = [
+    "IMPORT_RATES_USD",
+    "IMPORT_RATE_VERSION",
+    "IMPORT_ROLES",
+    "REQUIRED_IMPORT_USES",
+    "ImportAccepted",
+    "ImportJobRegistry",
+    "ImportRequest",
+    "ReconciliationReport",
+    "router",
+]

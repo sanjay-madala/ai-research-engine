@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -67,14 +68,24 @@ async def test_unverified_records_are_isolated_from_benchmark_snapshots() -> Non
 def test_rights_come_from_declared_permitted_uses() -> None:
     adapter = _adapter()
     record = adapter.record("10.5555/manual.1")
-    rights = adapter.rights_for(record)
+    rights = adapter.rights_for(record.identifier)
 
-    adapter.check_right(record, RightsUse.METADATA_INDEXING)
+    adapter.check_right(record.identifier, RightsUse.METADATA_INDEXING)
     with pytest.raises(RightsDenied):
-        adapter.check_right(record, RightsUse.MODEL_PROCESSING)
+        adapter.check_right(record.identifier, RightsUse.MODEL_PROCESSING)
     with pytest.raises(RightsDenied):
-        adapter.check_right(record, RightsUse.EXECUTION)
+        adapter.check_right(record.identifier, RightsUse.EXECUTION)
     assert rights
+
+
+def test_rights_checked_at_is_the_declared_check_time() -> None:
+    adapter = _adapter()
+
+    records = adapter.rights_for("10.5555/manual.1")
+
+    assert {record.checked_at for record in records} == {
+        datetime(2026, 1, 6, 9, 30, tzinfo=UTC)
+    }
 
 
 async def test_pdf_only_import_is_supported() -> None:

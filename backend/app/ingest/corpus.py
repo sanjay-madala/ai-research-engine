@@ -15,19 +15,22 @@ from typing import ClassVar, Literal
 from pydantic import BaseModel, Field
 
 from app.domain.types import DecisionCategory, DecisionLabelSource
-from app.ingest.adapter import Adapter
+from app.ingest.adapter import Adapter, CheckpointStore
 from app.ingest.arxiv import ArxivAdapter
 from app.ingest.code_data import CodeDataAdapter
 from app.ingest.hf_seed import HuggingFaceSeedAdapter
 from app.ingest.manual import ManualImportAdapter
 from app.ingest.openalex import OpenAlexAdapter
 from app.ingest.openreview import OpenReviewAdapter
+from app.ingest.rights_matrix import RightsDeclaration, RightsMatrix
+from app.shared.rights import RightsRecord
 
 
 class SourceEntry(BaseModel):
     revision: str
     path: str
     manifest_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    query: str | None = None
 
 
 class CorpusManifest(BaseModel):
@@ -40,7 +43,10 @@ def compute_source_digest(source_root: Path) -> str:
     digest = hashlib.sha256()
     for path in sorted(source_root.rglob("*")):
         if path.is_file():
+            digest.update(path.relative_to(source_root).as_posix().encode())
+            digest.update(b"\0")
             digest.update(path.read_bytes())
+            digest.update(b"\0")
     return digest.hexdigest()
 
 
@@ -52,7 +58,7 @@ class UnknownSourceError(KeyError):
 
 
 class FixtureCorpus:
-    ADAPTERS: ClassVar[dict[str, Callable[[Path], Adapter]]] = {
+    ADAPTERS: ClassVar[dict[str, Callable[..., Adapter]]] = {
         "hf_seed": HuggingFaceSeedAdapter,
         "openreview": OpenReviewAdapter,
         "arxiv": ArxivAdapter,
@@ -82,19 +88,50 @@ class FixtureCorpus:
     def source_root(self, source: str) -> Path:
         return self._root / self.entry(source).path
 
-    def verify(self) -> None:
-        for source in self.source_names():
-            actual = compute_source_digest(self.source_root(source))
-            if actual != self.manifest_digest(source):
+    def verify(self, source: str | None = None) -> None:
+        for name in (source,) if source is not None else self.source_names():
+            actual = compute_source_digest(self.source_root(name))
+            if actual != self.manifest_digest(name):
                 raise ValueError(
-                    f"corpus digest mismatch for {source}: {actual} != {self.manifest_digest(source)}"
+                    f"corpus digest mismatch for {name}: {actual} != {self.manifest_digest(name)}"
                 )
 
-    def adapter_for(self, source: str) -> Adapter:
-        adapter_type = self.ADAPTERS.get(source)
-        if adapter_type is None:
+    def rights_matrix(self, source: str) -> RightsMatrix:
+        matrix = RightsMatrix()
+        path = self.source_root(source) / "rights.json"
+        if not path.exists():
+            return matrix
+        declaration = RightsDeclaration.model_validate_json(path.read_bytes())
+        for entry in declaration.records:
+            matrix.record(
+                source,
+                RightsRecord(
+                    use=entry.use,
+                    decision=entry.decision,
+                    basis=entry.basis,
+                    checked_at=entry.checked_at,
+                    responsible_role=entry.responsible_role,
+                ),
+            )
+        return matrix
+
+    def adapter_for(
+        self,
+        source: str,
+        *,
+        checkpoints: CheckpointStore | None = None,
+        rights: RightsMatrix | None = None,
+    ) -> Adapter:
+        factory = self.ADAPTERS.get(source)
+        if factory is None:
             raise UnknownSourceError(source, tuple(sorted(self.ADAPTERS)))
-        return adapter_type(self.source_root(source))
+        root = self.source_root(source)
+        matrix = rights if rights is not None else self.rights_matrix(source)
+        if source == "openalex":
+            return OpenAlexAdapter(
+                root, query=self.entry(source).query or "", checkpoints=checkpoints, rights=matrix
+            )
+        return factory(root, checkpoints=checkpoints, rights=matrix)
 
 
 class FixtureReview(BaseModel):

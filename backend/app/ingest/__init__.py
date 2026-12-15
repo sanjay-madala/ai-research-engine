@@ -10,12 +10,15 @@ from app.ingest.adapter import (
     NormalizedRecord,
     RawRecord,
     ReplyLister,
+    RightsProvider,
     VersionLister,
+    payload_files,
 )
 from app.ingest.corpus import FixtureCorpus
 from app.ingest.coverage import (
     CoverageReport,
     IntakeRecord,
+    benchmark_eligible,
     build_coverage_report,
     normalize_decision,
     primary_rejection_cohort,
@@ -30,7 +33,13 @@ from app.ingest.retry import (
     VersionUnavailableError,
     retry_async,
 )
-from app.ingest.rights_matrix import RightsMatrix
+from app.ingest.rights_matrix import (
+    RightsDeclaration,
+    RightsDeclarationEntry,
+    RightsMatrix,
+    aggregate_status,
+    decision_for,
+)
 
 __all__ = [
     "Adapter",
@@ -48,14 +57,21 @@ __all__ = [
     "RawRecord",
     "ReplyLister",
     "RetryPolicy",
+    "RightsDeclaration",
+    "RightsDeclarationEntry",
     "RightsMatrix",
+    "RightsProvider",
     "SourceError",
     "SourceIntegrityError",
     "TransientSourceError",
     "VersionLister",
     "VersionUnavailableError",
+    "aggregate_status",
+    "benchmark_eligible",
     "build_coverage_report",
+    "decision_for",
     "normalize_decision",
+    "payload_files",
     "primary_rejection_cohort",
     "retry_async",
 ]

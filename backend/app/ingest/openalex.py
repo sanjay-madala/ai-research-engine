@@ -20,8 +20,10 @@ from app.ingest.adapter import (
     DiscoveryPage,
     NormalizedRecord,
     RawRecord,
+    payload_files,
 )
 from app.ingest.retry import SourceError, VersionUnavailableError
+from app.ingest.rights_matrix import RightsMatrix
 
 
 class WorkNotFoundError(SourceError):
@@ -97,17 +99,19 @@ class OpenAlexAdapter(BaseAdapter):
         self,
         root: Path,
         *,
+        query: str = "",
         checkpoints: CheckpointStore | None = None,
-        rights: object | None = None,
+        rights: RightsMatrix | None = None,
     ) -> None:
         super().__init__(checkpoints=checkpoints, rights=rights)
         self._root = root
-        self._last_query = ""
+        self._default_query = query
+        self._last_query = query
 
     def _works(self) -> list[OpenAlexWork]:
         return [
             OpenAlexWork.model_validate_json(path.read_bytes())
-            for path in sorted(self._root.glob("*.json"))
+            for path in payload_files(self._root)
         ]
 
     def _work(self, work_id: str) -> OpenAlexWork:
@@ -166,17 +170,18 @@ class OpenAlexAdapter(BaseAdapter):
             source=self.source_name, query=self._last_query, retrieved_at=self.retrieved_at
         )
 
-    async def discover(self, cursor: str | None = None, query: str = "") -> DiscoveryPage:
-        self._last_query = query
-        tokens = [token for token in query.casefold().split() if token]
+    async def discover(self, cursor: str | None = None, query: str | None = None) -> DiscoveryPage:
+        effective_query = query if query is not None else self._default_query
+        self._last_query = effective_query
+        tokens = [token for token in effective_query.casefold().split() if token]
         works = [
             work
             for work in self._works()
             if not tokens
-            or any(token in " ".join(work.all_titles).casefold() for token in tokens)
+            or all(token in " ".join(work.all_titles).casefold() for token in tokens)
         ]
         work_ids = tuple(sorted(work.id for work in works))
-        payload = b"".join(path.read_bytes() for path in sorted(self._root.glob("*.json")))
+        payload = b"".join(path.read_bytes() for path in payload_files(self._root))
         self._record_fetch(payload, hashlib.sha256(payload).hexdigest())
         self._cursor = None
         return DiscoveryPage(

@@ -7,9 +7,10 @@ Counts by year, domain and code availability document the sample.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
-from app.domain.types import DecisionCategory, DecisionLabelSource
+from app.domain.types import DecisionCategory, DecisionLabelSource, SourceVersionState, Version
 
 EXCLUDED = "excluded"
 
@@ -78,6 +79,15 @@ class CoverageReport:
             raise ValueError("code availability counts must sum to intake")
         if sum(self.exclusions.values()) != self.dispositions.get(EXCLUDED, 0):
             raise ValueError("every exclusion must have a reason")
+
+
+def benchmark_eligible(versions: Sequence[Version]) -> list[Version]:
+    """Only verified versions may enter a benchmark snapshot.
+
+    Manual imports and repository matches stay quarantined until a curator
+    verifies them (spec sections 4.1 and 4.2).
+    """
+    return [version for version in versions if version.state is SourceVersionState.VERIFIED]
 
 
 def primary_rejection_cohort(records: list[IntakeRecord]) -> list[IntakeRecord]:

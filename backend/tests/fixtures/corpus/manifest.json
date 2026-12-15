@@ -5,32 +5,33 @@
     "hf_seed": {
       "revision": "9f2c0a1d4e",
       "path": "hf_seed",
-      "manifest_digest": "679a5f27bb1b0073b94c252978fe9cd4eef595296e250de0db5d90f8f8a2a32a"
+      "manifest_digest": "07005fe32203e60624a34c0178e791178b9db15733c07c5f11e3fc7abc90cfea"
     },
     "openreview": {
-      "revision": "796ee7489670",
+      "revision": "cb578cf5fa25",
       "path": "openreview",
-      "manifest_digest": "796ee74896700ed861a5e33574fce5ab0df6aac35401d5e9dc44a0b8aa947afa"
+      "manifest_digest": "cb578cf5fa253d6d1d567464f5012e27dcc5b2160c606d363f9696d8ff10b4f6"
     },
     "arxiv": {
-      "revision": "bac8300e8470",
+      "revision": "dc4492aa3a2d",
       "path": "arxiv",
-      "manifest_digest": "bac8300e847047cfc7b0c1723389db05ca693add24b97919c8511b564e640578"
+      "manifest_digest": "dc4492aa3a2d218883ad34f06f3a13dde0b88777f54f228851171aa7e87e7b44"
     },
     "openalex": {
-      "revision": "f6b7fd144891",
+      "revision": "c8cafa0c7c84",
       "path": "openalex",
-      "manifest_digest": "f6b7fd144891c3b07d0cbb4c0311eb12e7e28bea0924acc4272465a96433501c"
+      "manifest_digest": "c8cafa0c7c84589de918631b6a5e4f859af01fc789d311b5a5a49abc3731161d",
+      "query": "sparse routing"
     },
     "code_data": {
-      "revision": "694f252970d2",
+      "revision": "2a0fb0c0dd86",
       "path": "code_data",
-      "manifest_digest": "694f252970d210ad67901bc88d8f36e31e3a26a704efb4d76474ec6f55e5b2d4"
+      "manifest_digest": "2a0fb0c0dd8604b2e1d157d8d37eb8740c7e7d022dad179fa2ea46c328106ca5"
     },
     "manual": {
-      "revision": "a38b7a85ff81",
+      "revision": "19dc0843f8d2",
       "path": "manual",
-      "manifest_digest": "a38b7a85ff81b01cc93588d63233df42f98f5d5cd17464d0308a9b755379fe65"
+      "manifest_digest": "19dc0843f8d203730f1dc7a301eb3d3b6871173fa6ecb19a899bdc241a056c2a"
     }
   }
 }

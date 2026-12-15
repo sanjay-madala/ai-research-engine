@@ -1,0 +1,12 @@
+{
+  "artefact": "code_data",
+  "records": [
+    {"use": "metadata_indexing", "decision": "allowed", "basis": "repository metadata is public", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "local_storage", "decision": "allowed", "basis": "repository licence permits local copies", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "model_processing", "decision": "unknown", "basis": "licence terms are per repository", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "external_model_transfer", "decision": "unknown", "basis": "licence terms are per repository", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "execution", "decision": "unknown", "basis": "code execution requires per-repository review", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "excerpting", "decision": "unknown", "basis": "licence terms are per repository", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "redistribution", "decision": "unknown", "basis": "licence terms are per repository", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"}
+  ]
+}

@@ -1,0 +1,12 @@
+{
+  "artefact": "hf_seed",
+  "records": [
+    {"use": "metadata_indexing", "decision": "allowed", "basis": "dataset card permits metadata indexing", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "local_storage", "decision": "allowed", "basis": "dataset card permits local copies for research use", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "model_processing", "decision": "unknown", "basis": "mixed upstream terms across submissions", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "external_model_transfer", "decision": "denied", "basis": "no permission to send content to external models", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "execution", "decision": "unknown", "basis": "code terms are per repository, not covered by the dataset licence", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "excerpting", "decision": "unknown", "basis": "mixed upstream terms", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
+    {"use": "redistribution", "decision": "unknown", "basis": "dataset licence does not cover individual papers", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"}
+  ]
+}
