@@ -108,3 +108,38 @@ async def test_invalid_rate_is_rejected(store: PostgresStore, project_id: uuid.U
 
     with pytest.raises(InvalidScientificInput):
         await store.ledger.reserve(make_entry(project_id, rate="not-a-number"))
+
+
+async def test_settle_cannot_push_spend_past_the_ceiling(
+    store: PostgresStore, project_id: uuid.UUID
+) -> None:
+    ledger = store.ledger
+    await ledger.set_ceiling(project_id, 1000.0)
+    first = make_entry(project_id, quantity=900)
+    await ledger.reserve(first)
+
+    results = await asyncio.gather(
+        ledger.settle(first.reservation_id, 1000.0),
+        ledger.reserve(make_entry(project_id, quantity=100)),
+        return_exceptions=True,
+    )
+    losers = [result for result in results if isinstance(result, BudgetConflict)]
+    assert len(losers) == 1
+    assert await ledger.available(project_id) == pytest.approx(0.0)
+    assert await ledger.available(project_id) >= 0.0
+
+
+async def test_settle_cannot_exceed_the_ceiling_even_without_concurrency(
+    store: PostgresStore, project_id: uuid.UUID
+) -> None:
+    ledger = store.ledger
+    await ledger.set_ceiling(project_id, 1000.0)
+    first = make_entry(project_id, quantity=900)
+    second = make_entry(project_id, quantity=100)
+    await ledger.reserve(first)
+    await ledger.reserve(second)
+
+    with pytest.raises(BudgetConflict):
+        await ledger.settle(first.reservation_id, 1000.0)
+
+    assert await ledger.available(project_id) == pytest.approx(0.0)

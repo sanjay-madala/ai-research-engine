@@ -24,6 +24,19 @@ from app.store.base import ArtifactRef
 _MISSING_CODES = frozenset({"404", "NoSuchKey", "NotFound"})
 
 
+class ArtifactVerificationError(Exception):
+    """Stored bytes do not match their content address."""
+
+
+def _verify(digest: str, data: bytes) -> bytes:
+    actual = hashlib.sha256(data).hexdigest()
+    if actual != digest:
+        raise ArtifactVerificationError(
+            f"artifact {digest} failed digest verification (found {actual})"
+        )
+    return data
+
+
 def _is_missing(exc: ClientError) -> bool:
     error = exc.response.get("Error", {})
     return str(error.get("Code", "")) in _MISSING_CODES
@@ -66,7 +79,7 @@ class LocalFileArtifactStore:
         path = self._path_for(ref.digest)
         if not path.exists():
             raise FileNotFoundError(path)
-        return await asyncio.to_thread(path.read_bytes)
+        return _verify(ref.digest, await asyncio.to_thread(path.read_bytes))
 
     async def exists(self, digest: str) -> bool:
         return self._path_for(digest).exists()
@@ -113,7 +126,7 @@ class S3ArtifactStore:
                 Bucket=self._bucket, Key=self._key(ref.digest)
             )
             body: bytes = response["Body"].read()
-            return body
+            return _verify(ref.digest, body)
 
         return await asyncio.to_thread(_get)
 

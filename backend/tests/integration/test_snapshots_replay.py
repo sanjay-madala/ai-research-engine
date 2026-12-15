@@ -156,3 +156,13 @@ async def test_unsealed_snapshot_can_be_sealed(store: PostgresStore, project_id:
         1,
     )
     assert sealed.sealed_at is not None
+
+
+def test_missing_hash_entry_fails_closed(
+    project_id: uuid.UUID, make_span: Callable[..., EvidenceSpan]
+) -> None:
+    span = make_span(uuid.uuid4(), created_at=BEFORE, updated_at=BEFORE)
+    snapshot = build_snapshot(project_id, [span], hashes={})
+    with pytest.raises(ReplayViolation) as excinfo:
+        assert_permitted(snapshot, span)
+    assert excinfo.value.code == "record_hash_missing"

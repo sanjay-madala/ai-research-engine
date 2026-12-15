@@ -83,7 +83,13 @@ def assert_permitted(snapshot: Snapshot, record: MutableRecord) -> None:
             field="record_id",
         )
     expected_hash = snapshot.record_hashes.get(str(record.id))
-    if expected_hash is not None and expected_hash != record_hash(record):
+    if expected_hash is None:
+        raise ReplayViolation(
+            "record_hash_missing",
+            f"record {record.id} has no sealed hash; a permitted id without a hash fails closed",
+            field="record_id",
+        )
+    if expected_hash != record_hash(record):
         raise ReplayViolation(
             "record_hash_mismatch",
             f"record {record.id} does not match its sealed hash",
