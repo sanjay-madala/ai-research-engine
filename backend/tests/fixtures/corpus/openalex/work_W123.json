@@ -1,0 +1,20 @@
+{
+  "id": "https://openalex.org/W123",
+  "doi": "https://doi.org/10.1234/abc",
+  "display_name": "Sparse routing for long documents",
+  "title_variants": [
+    "Sparse Routing for Long Documents",
+    "sparse routing long documents"
+  ],
+  "publication_year": 2018,
+  "authorships": [
+    {"author": {"display_name": "A. Chen"}},
+    {"author": {"display_name": "B. Ortiz"}}
+  ],
+  "referenced_works": ["https://openalex.org/W1", "https://openalex.org/W2"],
+  "cited_by_count": 42,
+  "counts_by_year": [
+    {"year": 2019, "cited_by_count": 5},
+    {"year": 2020, "cited_by_count": 37}
+  ]
+}
