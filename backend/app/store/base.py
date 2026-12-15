@@ -31,7 +31,7 @@ from app.domain.types import (
     Version,
     Work,
 )
-from app.shared.idempotency import IdempotencyRecord
+from app.shared.idempotency import IdempotencyStore
 
 T = TypeVar("T", bound=MutableRecord)
 
@@ -81,12 +81,6 @@ class Ledger(typing.Protocol):
     async def available(self, project_id: uuid.UUID) -> float: ...
 
 
-class IdempotencyGuard(typing.Protocol):
-    def get(self, key: str) -> IdempotencyRecord | None: ...
-
-    def put(self, record: IdempotencyRecord) -> None: ...
-
-
 class Store(typing.Protocol):
     works: Repository[Work]
     versions: Repository[Version]
@@ -104,5 +98,5 @@ class Store(typing.Protocol):
     findings: Repository[Finding]
     audit: AuditLog
     ledger: Ledger
-    idempotency: IdempotencyGuard
+    idempotency: IdempotencyStore
     artifacts: ArtifactStore

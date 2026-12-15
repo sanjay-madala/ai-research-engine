@@ -104,13 +104,13 @@ class InMemoryLedger:
 
 class InMemoryIdempotency:
     def __init__(self) -> None:
-        self._records: dict[str, IdempotencyRecord] = {}
+        self._records: dict[tuple[uuid.UUID, str], IdempotencyRecord] = {}
 
-    def get(self, key: str) -> IdempotencyRecord | None:
-        return self._records.get(key)
+    async def get(self, project_id: uuid.UUID, key: str) -> IdempotencyRecord | None:
+        return self._records.get((project_id, key))
 
-    def put(self, record: IdempotencyRecord) -> None:
-        self._records.setdefault(record.key, record)
+    async def put(self, record: IdempotencyRecord) -> None:
+        self._records.setdefault((record.project_id, record.key), record)
 
 
 @dataclass
