@@ -3,8 +3,9 @@
 Sentences are classified into the five claim kinds, multi-part claims are
 split when each part can be true or false independently, and the fields that
 change a claim's meaning (qualifiers, units, sample size, uncertainty,
-comparator, evaluation scope) are preserved. A field that is absent stays
-``None``: a missing value is never inferred as zero.
+comparator, evaluation scope) are preserved. Sentence-level context is
+inherited by every split part, with part-specific values winning. A field that
+is absent stays ``None``: a missing value is never inferred as zero.
 
 Persistence maps the contract fields as follows: ``evaluation_scope``,
 ``units``, ``sample_size`` and ``qualifiers`` go into ``Claim.conditions`` with
@@ -95,7 +96,7 @@ _COMPARATOR_RE = re.compile(
     re.IGNORECASE,
 )
 _SCOPE_ON_RE = re.compile(r"\bon\s+(?:the\s+)?([A-Z][\w.-]*(?:\s+(?:and\s+)?[A-Z0-9][\w.-]*)*)")
-_SCOPE_UNDER_RE = re.compile(r"\bunder\s+([^,;.]+)")
+_SCOPE_UNDER_RE = re.compile(r"\bunder\s+([^,;.(]+)")
 _SCOPE_REGIME_RE = re.compile(r"\bin\s+the\s+([^,;.]*(?:regime|setting|condition)[^,;.]*)", re.IGNORECASE)
 _QUALIFIER_RE = re.compile(
     r"\b(only|up to|at most|at least|approximately|about|roughly|always|never|in most cases|generally|on average)\b",
@@ -226,6 +227,30 @@ class ClaimFields:
     sample_size: str | None = None
     qualifiers: tuple[str, ...] = ()
 
+    def merged_with(self, shared: ClaimFields) -> ClaimFields:
+        """Part-specific values win; sentence-level context fills the gaps.
+
+        A qualifier, sample size, uncertainty or scope stated once for the whole
+        sentence applies to every part split out of it (spec section 5.1 step 2).
+        """
+
+        def pick(name: str) -> str | None:
+            own: str | None = getattr(self, name)
+            inherited: str | None = getattr(shared, name)
+            return own if own is not None else inherited
+
+        return ClaimFields(
+            population=pick("population"),
+            intervention=pick("intervention"),
+            comparator=pick("comparator"),
+            outcome=pick("outcome"),
+            evaluation_scope=pick("evaluation_scope"),
+            uncertainty=pick("uncertainty"),
+            units=pick("units"),
+            sample_size=pick("sample_size"),
+            qualifiers=tuple(dict.fromkeys((*self.qualifiers, *shared.qualifiers))),
+        )
+
 
 @dataclass(frozen=True)
 class ClaimDraft:
@@ -234,6 +259,7 @@ class ClaimDraft:
     location: TextLocation
     fields: ClaimFields
     in_appendix: bool = False
+    confidence: float = 0.8
 
     def to_claim(
         self,
@@ -283,7 +309,7 @@ def _first_match(patterns: Sequence[re.Pattern[str]], text: str) -> str | None:
 
 def _group1(pattern: re.Pattern[str], text: str) -> str | None:
     match = pattern.search(text)
-    return match.group(1).strip() if match else None
+    return match.group(1).strip().rstrip(".,;:") if match else None
 
 
 def extract_fields(text: str) -> ClaimFields:
@@ -312,13 +338,15 @@ def _claim_drafts(
     drafts: list[ClaimDraft] = []
     locator = document.locator_for(section.index, "paragraph", paragraph.index)
     for sentence_start, _, sentence in _sentence_spans(paragraph.text):
-        if _BOILERPLATE.search(sentence) or len(sentence.split()) < 4:
+        if _BOILERPLATE.search(sentence):
             continue
         sentence_type = _classify(sentence)
         if sentence_type is None:
             continue
+        sentence_fields = extract_fields(sentence)
         for start, end, part in split_multi_part(sentence, base_offset=sentence_start):
-            claim_type = _classify(part) or sentence_type
+            part_type = _classify(part)
+            claim_type = part_type or sentence_type
             absolute_start = paragraph.offset.start + start
             absolute_end = paragraph.offset.start + end
             drafts.append(
@@ -332,23 +360,20 @@ def _claim_drafts(
                         end_offset=absolute_end,
                         text_digest=text_digest(part),
                     ),
-                    fields=extract_fields(part),
+                    fields=extract_fields(part).merged_with(sentence_fields),
                     in_appendix=section.is_appendix,
+                    confidence=0.9 if part_type else 0.7,
                 )
             )
     return drafts
 
 
 def extract_claims(document: ParsedDocument, version_id: uuid.UUID) -> list[ClaimDraft]:
+    """Every claim occurrence is kept: repeats at different offsets are distinct evidence."""
     drafts: list[ClaimDraft] = []
-    seen: set[str] = set()
     for section in document.sections:
         for paragraph in section.paragraphs:
-            for draft in _claim_drafts(document, section, paragraph, version_id):
-                if draft.text in seen:
-                    continue
-                seen.add(draft.text)
-                drafts.append(draft)
+            drafts.extend(_claim_drafts(document, section, paragraph, version_id))
     return drafts
 
 
@@ -375,6 +400,7 @@ async def persist_claims(
                 end_offset=draft.location.end_offset,
                 text_digest=draft.location.text_digest,
                 extractor=EXTRACTOR_VERSION,
+                confidence=draft.confidence,
             )
         )
         claim = draft.to_claim(

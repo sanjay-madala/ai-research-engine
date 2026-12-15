@@ -135,3 +135,63 @@ async def test_persisted_claims_resolve_to_their_evidence_spans(
     assert span.artifact_digest == document.digest
     assert span.locator.startswith("section-")
     assert document.text[span.start_offset : span.end_offset] == claim.text
+
+
+def test_split_parts_inherit_sentence_level_context() -> None:
+    drafts = _drafts(
+        "We observe accuracy improves by 2 pp and latency drops by 10 ms "
+        "on ImageNet only (n = 5 seeds, ± 0.4)."
+    )
+    assert len(drafts) == 2
+    assert "n = 5" not in drafts[0].text
+    for draft in drafts:
+        assert draft.fields.sample_size == "n = 5"
+        assert draft.fields.uncertainty == "± 0.4"
+        assert draft.fields.evaluation_scope == "ImageNet"
+        assert "only" in draft.fields.qualifiers
+
+
+def test_part_specific_fields_win_over_the_sentence_context() -> None:
+    drafts = _drafts(
+        "We observe accuracy improves by 2 pp on CIFAR and latency drops by 10 ms on ImageNet."
+    )
+    assert len(drafts) == 2
+    assert drafts[0].fields.evaluation_scope == "CIFAR"
+    assert drafts[1].fields.evaluation_scope == "ImageNet"
+
+
+def test_short_claims_are_not_dropped() -> None:
+    drafts = _drafts("Accuracy improved 2%.")
+    assert len(drafts) == 1
+    assert drafts[0].claim_type == ClaimType.OBSERVATION
+
+
+def test_repeated_claims_keep_their_own_locations() -> None:
+    document = _document(
+        "# One\n\nAccuracy improves by 3 pp on ImageNet.\n\n"
+        "# Two\n\nAccuracy improves by 3 pp on ImageNet."
+    )
+    drafts = extract_claims(document, version_id=uuid.uuid4())
+    assert len(drafts) == 2
+    assert len({d.location.start_offset for d in drafts}) == 2
+    assert len({d.location.locator for d in drafts}) == 2
+
+
+async def test_persisted_spans_record_extractor_confidence(
+    memory_store: InMemoryStore,
+) -> None:
+    project_id = uuid.uuid4()
+    document = _document("We observe that accuracy improves by 3 pp on ImageNet.")
+    drafts = extract_claims(document, version_id=uuid.uuid4())
+    claims = await persist_claims(
+        memory_store,
+        project_id=project_id,
+        drafts=drafts,
+        artifact_digest=document.digest,
+        actor="librarian",
+        provenance=Provenance(source="fixture", extractor="fixture-text/1.0"),
+    )
+    span = await memory_store.evidence_spans.get(project_id, claims[0].evidence_ids[0])
+    assert span is not None
+    assert span.confidence is not None
+    assert 0 < span.confidence <= 1
