@@ -1,0 +1,17 @@
+{
+  "doi": "10.5555/manual.1",
+  "url": "https://example.org/paper",
+  "pdf_path": null,
+  "attribution": "Jane Doe",
+  "source": "curator upload",
+  "availability_date": "2026-01-05",
+  "verified": false,
+  "permitted_uses": ["metadata_indexing", "local_storage"],
+  "unpermitted_uses": [
+    "model_processing",
+    "external_model_transfer",
+    "execution",
+    "excerpting",
+    "redistribution"
+  ]
+}
