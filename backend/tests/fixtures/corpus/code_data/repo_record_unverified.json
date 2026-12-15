@@ -1,0 +1,11 @@
+{
+  "upstream_url": "https://github.com/example/unrelated",
+  "claimed_association": "10.1234/abc",
+  "commit": null,
+  "release_date": null,
+  "license": null,
+  "dependency_lock": null,
+  "model_versions": {},
+  "dataset_versions": {},
+  "implementation_evidence": null
+}

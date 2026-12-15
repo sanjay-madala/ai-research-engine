@@ -1,0 +1,15 @@
+{
+  "upstream_url": "https://github.com/example/sparse-routing",
+  "claimed_association": "10.1234/abc",
+  "commit": "9f8e7d6c5b4a",
+  "release_date": "2019-03-04",
+  "license": "MIT",
+  "dependency_lock": {"file": "uv.lock", "sha256": "5d41402abc4b2a76b9719d911017c592aabbccddeeff00112233445566778899"},
+  "model_versions": {"router": "v2.1"},
+  "dataset_versions": {"longdocs": "2019-01"},
+  "implementation_evidence": {
+    "variant": "ablation-A",
+    "config_file": "configs/ablation_a.yaml",
+    "matches_reported_table": "Table 3"
+  }
+}
