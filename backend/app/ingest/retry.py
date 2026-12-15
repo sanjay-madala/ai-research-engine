@@ -10,9 +10,6 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
-from typing import TypeVar
-
-T = TypeVar("T")
 
 
 class SourceError(Exception):
@@ -75,7 +72,7 @@ class RetryPolicy:
 Sleep = Callable[[float], Awaitable[None]]
 
 
-async def retry_async(
+async def retry_async[T](
     operation: Callable[[], Awaitable[T]],
     *,
     policy: RetryPolicy | None = None,

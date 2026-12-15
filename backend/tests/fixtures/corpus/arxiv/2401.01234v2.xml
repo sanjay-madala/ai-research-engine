@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>arXiv Query: search_query=id:2401.01234v2</title>
+  <entry>
+    <id>http://arxiv.org/abs/2401.01234v2</id>
+    <updated>2024-02-10T00:00:00Z</updated>
+    <published>2024-01-02T00:00:00Z</published>
+    <title>Sparse routing for long documents, revised</title>
+    <summary>We study sparse routing for long documents with a matched baseline.</summary>
+    <author><name>A. Chen</name></author>
+    <author><name>B. Ortiz</name></author>
+    <author><name>C. Ito</name></author>
+    <link href="http://arxiv.org/abs/2401.01234v2" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2401.01234v2" rel="related" type="application/pdf"/>
+  </entry>
+</feed>

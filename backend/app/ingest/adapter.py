@@ -198,3 +198,8 @@ class Adapter(Protocol):
 @runtime_checkable
 class ReplyLister(Protocol):
     async def list_replies(self, forum_id: str) -> list[RawRecord]: ...
+
+
+@runtime_checkable
+class VersionLister(Protocol):
+    def available_versions(self, external_id: str) -> list[str]: ...

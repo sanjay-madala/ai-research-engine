@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<feed xmlns="http://www.w3.org/2005/Atom">
+  <title>arXiv Query: search_query=id:2401.05678v1</title>
+  <entry>
+    <id>http://arxiv.org/abs/2401.05678v1</id>
+    <updated>2024-01-20T00:00:00Z</updated>
+    <published>2024-01-20T00:00:00Z</published>
+    <title>Warm starts for non-convex optimization</title>
+    <summary>A theory of warm-started optimization.</summary>
+    <author><name>D. Novak</name></author>
+    <link href="http://arxiv.org/abs/2401.05678v1" rel="alternate" type="text/html"/>
+    <link title="pdf" href="http://arxiv.org/pdf/2401.05678v1" rel="related" type="application/pdf"/>
+  </entry>
+</feed>

@@ -87,7 +87,7 @@ async def test_nested_replies_v2() -> None:
 
 async def test_version_resolution_is_exact() -> None:
     adapter = _adapter()
-    versions = adapter.versions_of("F1")
+    versions = adapter.available_versions("F1")
 
     assert len(versions) == 2
     raw = await adapter.fetch_version("F1", versions[0])

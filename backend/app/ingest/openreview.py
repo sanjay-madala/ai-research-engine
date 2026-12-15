@@ -130,7 +130,7 @@ class OpenReviewAdapter(BaseAdapter):
                 roots[str(note["id"])] = note
         return roots
 
-    def versions_of(self, external_id: str) -> list[str]:
+    def available_versions(self, external_id: str) -> list[str]:
         notes = [note for note in self._load() if str(note["id"]) == external_id]
         ordered = sorted(notes, key=self._sort_time)
         return [self._revision(note) for note in ordered]
