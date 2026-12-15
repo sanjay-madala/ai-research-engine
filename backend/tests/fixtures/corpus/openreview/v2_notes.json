@@ -1,0 +1,64 @@
+{
+  "venue_id": "ICLR.cc/2024/Conference",
+  "notes": [
+    {
+      "id": "S2",
+      "forum": "S2",
+      "number": 10,
+      "replyto": null,
+      "invitations": ["ICLR.cc/2024/Conference/-/Submission"],
+      "content": {
+        "title": {"value": "Calibrated abstention for retrieval agents"},
+        "authors": {"value": ["B. Li", "K. Muller"]},
+        "venue": {"value": "Submitted to ICLR 2024"}
+      },
+      "cdate": 1700000000000,
+      "pdate": 1700000100000,
+      "mdate": 1700000200000,
+      "version": 1,
+      "public": true
+    },
+    {
+      "id": "R2",
+      "forum": "S2",
+      "replyto": "S2",
+      "invitations": ["ICLR.cc/2024/Conference/Submission10/-/Official_Review"],
+      "content": {
+        "review": {"value": "The abstention threshold is tuned on the test split."},
+        "rating": {"value": 2},
+        "decision": {"value": "Reject"}
+      },
+      "cdate": 1700000300000,
+      "pdate": 1700000400000,
+      "mdate": 1700000400000,
+      "version": 1,
+      "public": true
+    },
+    {
+      "id": "A2",
+      "forum": "S2",
+      "replyto": "R2",
+      "invitations": ["ICLR.cc/2024/Conference/Submission10/-/Rebuttal"],
+      "content": {
+        "rebuttal": {"value": "The threshold was chosen on validation; we clarified Section 4."}
+      },
+      "cdate": 1700000500000,
+      "pdate": 1700000600000,
+      "mdate": 1700000600000,
+      "version": 1,
+      "public": true
+    },
+    {
+      "id": "D2",
+      "forum": "S2",
+      "replyto": "S2",
+      "invitations": ["ICLR.cc/2024/Conference/Submission10/-/Decision"],
+      "content": {"decision": {"value": "Reject (Poster)"}},
+      "cdate": 1700000700000,
+      "pdate": 1700000800000,
+      "mdate": 1700000800000,
+      "version": 1,
+      "public": true
+    }
+  ]
+}

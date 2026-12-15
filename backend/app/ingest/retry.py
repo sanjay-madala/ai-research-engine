@@ -69,7 +69,7 @@ class RetryPolicy:
     base_delay_seconds: float = 0.5
 
     def delay_for(self, retry_number: int) -> float:
-        return self.base_delay_seconds * (2 ** (retry_number - 1))
+        return self.base_delay_seconds * float(2 ** (retry_number - 1))
 
 
 Sleep = Callable[[float], Awaitable[None]]

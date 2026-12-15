@@ -1,0 +1,81 @@
+{
+  "venue_id": "ICLR.cc/2018/Conference",
+  "notes": [
+    {
+      "id": "F1",
+      "forum": "F1",
+      "number": 1,
+      "parentId": null,
+      "invitation": "ICLR.cc/2018/Conference/-/Blind_Submission",
+      "content": {
+        "title": "Deep kernels for spatio-temporal data",
+        "authors": ["A. Rao", "M. Singh"],
+        "venue": "ICLR 2018 conference track"
+      },
+      "cdate": 1510000000000,
+      "tcdate": 1510000000000,
+      "tmdate": 1510100000000,
+      "public": true
+    },
+    {
+      "id": "F1",
+      "forum": "F1",
+      "number": 1,
+      "parentId": null,
+      "invitation": "ICLR.cc/2018/Conference/-/Blind_Submission",
+      "content": {
+        "title": "Deep kernels for spatio-temporal data",
+        "authors": ["A. Rao", "M. Singh"],
+        "venue": "ICLR 2018 conference track"
+      },
+      "cdate": 1510000000000,
+      "tcdate": 1510000000000,
+      "tmdate": 1510150000000,
+      "public": true
+    },
+    {
+      "id": "R1",
+      "forum": "F1",
+      "parentId": "F1",
+      "invitation": "ICLR.cc/2018/Conference/-/Official_Review",
+      "content": {
+        "title": "Official Review",
+        "review": "The baseline is not matched on compute.",
+        "rating": 3,
+        "decision": "Reject"
+      },
+      "cdate": 1510200000000,
+      "tcdate": 1510200000000,
+      "tmdate": 1510200000000,
+      "public": true
+    },
+    {
+      "id": "A1",
+      "forum": "F1",
+      "parentId": "R1",
+      "invitation": "ICLR.cc/2018/Conference/-/Author_Response",
+      "content": {
+        "title": "Author Response",
+        "response": "We added a compute-matched baseline in Table 4."
+      },
+      "cdate": 1510300000000,
+      "tcdate": 1510300000000,
+      "tmdate": 1510300000000,
+      "public": true
+    },
+    {
+      "id": "M1",
+      "forum": "F1",
+      "parentId": "F1",
+      "invitation": "ICLR.cc/2018/Conference/-/Meta_Review",
+      "content": {
+        "metareview": "Reject: the central comparison remains unmatched.",
+        "decision": "Reject"
+      },
+      "cdate": 1510400000000,
+      "tcdate": 1510400000000,
+      "tmdate": 1510400000000,
+      "public": true
+    }
+  ]
+}

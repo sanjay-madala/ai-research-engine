@@ -41,6 +41,9 @@ class NormalizedRecord(BaseModel):
     title: str | None = None
     authors: tuple[str, ...] = ()
     public_time: datetime | None = None
+    created_time: datetime | None = None
+    published_time: datetime | None = None
+    modified_time: datetime | None = None
     forum: str | None = None
     parent_id: str | None = None
     invitation: str | None = None
