@@ -77,3 +77,19 @@ def test_missing_values_are_never_treated_as_zero() -> None:
 
 def test_every_finding_carries_a_locator() -> None:
     assert all(f.locator.startswith("section-") for f in _report().findings)
+
+
+def test_table_without_numeric_values_is_unreadable_not_conflict() -> None:
+    report = _report("Accuracy improves to 77.0.\n\n| Metric | Value |\n|---|---|\n| Accuracy | N/A |")
+    assert "conflict" not in {finding.status for finding in report.findings}
+    unreadable = [finding for finding in report.findings if finding.status == "unreadable"]
+    assert unreadable
+    assert unreadable[0].reason
+
+
+def test_percentage_range_without_from_keeps_both_bounds_as_levels() -> None:
+    findings = _report("Accuracy improved 60% to 63% on CIFAR.").findings
+    assert {(finding.value, finding.kind) for finding in findings} == {
+        (60.0, NumericKind.ABSOLUTE),
+        (63.0, NumericKind.ABSOLUTE),
+    }

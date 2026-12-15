@@ -51,7 +51,7 @@ _PERCENT = re.compile(r"(?P<value>\d+(?:\.\d+)?)\s*%")
 _RANGE = re.compile(
     r"from\s+(?P<low>\d+(?:\.\d+)?)\s*%\s+to\s+(?P<high>\d+(?:\.\d+)?)\s*%", re.IGNORECASE
 )
-_PLAIN = re.compile(r"(?<![\w.])(?P<value>\d+(?:\.\d+)?)(?![\w.%])")
+_PLAIN = re.compile(r"(?<![\w.])(?P<value>\d+(?:\.\d+)?)(?![\w%])(?!\.\d)")
 _CHANGE_VERB = re.compile(
     r"\b(improv\w*|reduc\w*|increas\w*|decreas\w*|drop\w*|gain\w*|ris\w*|rose)\b", re.IGNORECASE
 )
@@ -122,6 +122,12 @@ def _table_lookup(
             return (
                 "ambiguous",
                 f"metric '{metric}' matches more than one column or row in {table_locator}",
+                values,
+            )
+        if not values:
+            return (
+                "unreadable",
+                f"metric '{metric}' is present in {table_locator} but has no numeric values",
                 values,
             )
         return "verified", f"metric '{metric}' resolved in {table_locator}", values
@@ -253,6 +259,9 @@ def _check_paragraph(
         if _RELATIVE_WORD.search(after) or _RELATIVE_WORD.search(before):
             kind = NumericKind.RELATIVE_PERCENTAGE
             reason = "explicitly relative percentage"
+        elif re.match(r"\s*to\s+\d", after):
+            kind = NumericKind.ABSOLUTE
+            reason = "lower bound of a percentage range is a level, not a change"
         elif re.search(r"\bby\s+$", before, re.IGNORECASE):
             kind = NumericKind.RELATIVE_PERCENTAGE
             reason = "change stated with 'by' is relative"
