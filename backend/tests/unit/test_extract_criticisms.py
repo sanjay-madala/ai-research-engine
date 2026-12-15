@@ -129,15 +129,51 @@ async def test_severity_agreement_and_confidence_are_separate_signals() -> None:
 async def test_persisted_criticisms_keep_the_matrix_fields(memory_store: InMemoryStore) -> None:
     project_id = uuid.uuid4()
     drafts = await extract_criticisms([_review()])
-    records = await persist_criticisms(
+    persisted = await persist_criticisms(
         memory_store,
         project_id=project_id,
         drafts=drafts,
         actor="reviewer-pipeline",
         provenance=Provenance(source="fixture-review", extractor="criticism-rules/1.0"),
     )
-    assert len(records) == 3
-    stored = await memory_store.criticisms.get(project_id, records[0].id)
+    assert len(persisted.objections) == 3
+    stored = await memory_store.criticisms.get(project_id, persisted.objections[0].id)
     assert stored is not None
-    assert stored.taxonomy == records[0].taxonomy
-    assert stored.severity == records[0].severity
+    assert stored.taxonomy == persisted.objections[0].taxonomy
+    assert stored.severity == persisted.objections[0].severity
+
+
+async def test_rationale_and_engine_inference_are_persisted_separately(
+    memory_store: InMemoryStore,
+) -> None:
+    project_id = uuid.uuid4()
+    rationale = "Rejected: the paper lacks a fair comparison. The writing is unclear."
+    note = FeedbackNote(
+        note_id="decision-1",
+        speaker_type="decision",
+        text=rationale,
+        official_rationale=rationale,
+    )
+    drafts = await extract_criticisms([note])
+    assert len(drafts) == 2
+    corrected = with_curator_codes(drafts[0], (ObjectionCode.COMM,))
+    await persist_criticisms(
+        memory_store,
+        project_id=project_id,
+        drafts=[corrected, drafts[1]],
+        actor="reviewer-pipeline",
+        provenance=Provenance(source="fixture-review"),
+    )
+    page, _ = await memory_store.criticisms.list(project_id, limit=100)
+    rationale_records = [record for record in page if record.source_note == rationale]
+    assert len(rationale_records) == 1
+    assert rationale_records[0].speaker_type == "decision"
+    engine_records = [record for record in page if record.speaker_type == "engine"]
+    assert len(engine_records) == 2
+    assert {record.taxonomy for record in engine_records} == {
+        drafts[0].engine_inference.taxonomy,
+        drafts[1].engine_inference.taxonomy,
+    }
+    objection = next(record for record in page if record.source_note == "decision-1#issue-1")
+    assert objection.taxonomy == (ObjectionCode.COMM,)
+    assert objection.taxonomy != drafts[0].engine_inference.taxonomy

@@ -3,8 +3,10 @@
 Spec section 5.1 step 3 and section 5.2: one criticism per issue, speaker
 category and target recorded, author replies linked, and a rebuttal treated as
 a response only - it never marks an objection resolved. Severity, agreement and
-confidence are recorded as separate signals, and the official rejection
-rationale is kept verbatim in its own field, apart from the engine's inference.
+confidence are recorded as separate signals. Persistence keeps the official
+rejection rationale verbatim in its own record (with the source speaker type)
+and the engine's inference in an ``engine`` record, so neither can overwrite
+the other.
 """
 
 from __future__ import annotations
@@ -278,6 +280,26 @@ def with_curator_codes(
     return replace(draft, taxonomy=tuple(codes))
 
 
+@dataclass(frozen=True)
+class PersistedCriticisms:
+    """Records written for a batch of drafts, kept apart by role.
+
+    ``objections`` are the current (possibly curator-corrected) criticisms,
+    ``rationales`` hold each note's official rationale verbatim with its source
+    speaker type, and ``inferences`` hold the engine's original assessment with
+    speaker type ``engine``. A rationale record is never rewritten by later
+    inference or correction.
+    """
+
+    objections: tuple[Criticism, ...]
+    rationales: tuple[Criticism, ...]
+    inferences: tuple[Criticism, ...]
+
+    @property
+    def all(self) -> tuple[Criticism, ...]:
+        return (*self.objections, *self.rationales, *self.inferences)
+
+
 async def persist_criticisms(
     store: Store,
     *,
@@ -285,22 +307,70 @@ async def persist_criticisms(
     drafts: Sequence[CriticismDraft],
     actor: str,
     provenance: Provenance,
-) -> list[Criticism]:
-    records: list[Criticism] = []
+) -> PersistedCriticisms:
+    objections: list[Criticism] = []
+    rationales: list[Criticism] = []
+    inferences: list[Criticism] = []
+    rationale_notes: set[str] = set()
     for draft in drafts:
-        record = Criticism(
-            project_id=project_id,
-            actor=actor,
-            provenance=provenance,
-            source_note=draft.source_note,
-            speaker_type=draft.speaker_type,
-            claim_ids=draft.claim_ids,
-            taxonomy=draft.taxonomy,
-            severity=draft.severity,
-            agreement=draft.agreement,
-            confidence=draft.confidence,
-            response_ids=draft.response_ids,
-            current_status=draft.current_status,
+        objections.append(
+            await store.criticisms.create(
+                Criticism(
+                    project_id=project_id,
+                    actor=actor,
+                    provenance=provenance,
+                    source_note=draft.source_note,
+                    speaker_type=draft.speaker_type,
+                    claim_ids=draft.claim_ids,
+                    taxonomy=draft.taxonomy,
+                    severity=draft.severity,
+                    agreement=draft.agreement,
+                    confidence=draft.confidence,
+                    response_ids=draft.response_ids,
+                    current_status=draft.current_status,
+                )
+            )
         )
-        records.append(await store.criticisms.create(record))
-    return records
+        inferences.append(
+            await store.criticisms.create(
+                Criticism(
+                    project_id=project_id,
+                    actor=actor,
+                    provenance=provenance.model_copy(
+                        update={"source": f"{provenance.source}:engine-inference"}
+                    ),
+                    source_note=f"{draft.source_note}#engine-inference",
+                    speaker_type="engine",
+                    claim_ids=draft.claim_ids,
+                    taxonomy=draft.engine_inference.taxonomy,
+                    severity=draft.engine_inference.severity,
+                    agreement=draft.engine_inference.agreement,
+                    confidence=draft.engine_inference.confidence,
+                )
+            )
+        )
+        if draft.official_rationale is not None and draft.note_id not in rationale_notes:
+            rationale_notes.add(draft.note_id)
+            rationales.append(
+                await store.criticisms.create(
+                    Criticism(
+                        project_id=project_id,
+                        actor=actor,
+                        provenance=provenance.model_copy(
+                            update={"source": f"{provenance.source}:rationale"}
+                        ),
+                        source_note=draft.official_rationale,
+                        speaker_type=draft.speaker_type,
+                        claim_ids=(),
+                        taxonomy=(),
+                        severity=0,
+                        agreement=0,
+                        confidence=0,
+                    )
+                )
+            )
+    return PersistedCriticisms(
+        objections=tuple(objections),
+        rationales=tuple(rationales),
+        inferences=tuple(inferences),
+    )
