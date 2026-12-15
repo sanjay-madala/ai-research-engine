@@ -44,3 +44,22 @@ def test_merging_keeps_one_family_for_every_member() -> None:
     for member in members[1:]:
         registry.merge(family, members[0], member, actor="curator", reason="same", timestamp=NOW)
     assert {registry.family_of(member) for member in members} == {family}
+
+
+def test_stacked_merges_unwind_one_split_at_a_time() -> None:
+    registry = FamilyRegistry()
+    original_family, merged_family = uuid.uuid4(), uuid.uuid4()
+    member = uuid.uuid4()
+    registry.merge(
+        original_family, member, uuid.uuid4(), actor="curator", reason="original", timestamp=NOW
+    )
+    registry.merge(
+        merged_family, member, uuid.uuid4(), actor="curator", reason="first merge", timestamp=NOW
+    )
+    registry.merge(
+        merged_family, member, uuid.uuid4(), actor="curator", reason="second merge", timestamp=NOW
+    )
+    registry.split(merged_family, member, actor="curator", reason="undo second", timestamp=NOW)
+    assert registry.family_of(member) == merged_family
+    registry.split(merged_family, member, actor="curator", reason="undo first", timestamp=NOW)
+    assert registry.family_of(member) == original_family

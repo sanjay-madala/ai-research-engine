@@ -27,6 +27,7 @@ class FamilyEvent:
 class FamilyRegistry:
     _family: dict[uuid.UUID, uuid.UUID] = field(default_factory=dict)
     _history: list[FamilyEvent] = field(default_factory=list)
+    _consumed_merges: set[int] = field(default_factory=set)
 
     def family_of(self, work_id: uuid.UUID) -> uuid.UUID | None:
         return self._family.get(work_id)
@@ -67,12 +68,16 @@ class FamilyRegistry:
         timestamp: datetime,
     ) -> FamilyEvent:
         prior: uuid.UUID | None = None
-        for event in reversed(self._history):
+        for index in range(len(self._history) - 1, -1, -1):
+            event = self._history[index]
+            if index in self._consumed_merges:
+                continue
             if event.action != "merge" or event.family_id != family_id:
                 continue
             for candidate, previous_family in event.previous:
                 if candidate == member:
                     prior = previous_family
+                    self._consumed_merges.add(index)
                     break
             else:
                 continue
