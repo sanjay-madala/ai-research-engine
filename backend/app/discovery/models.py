@@ -78,6 +78,7 @@ class TransferMapping(BaseModel):
 
     operation: str = Field(min_length=1)
     constraints: tuple[str, ...] = ()
+    constraint_mapping: dict[str, str] = Field(default_factory=dict)
     field_specific_terms: tuple[str, ...] = ()
     mapped_components: tuple[str, ...] = ()
     breaking_components: tuple[str, ...] = ()

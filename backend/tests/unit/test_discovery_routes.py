@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime
 
@@ -7,6 +8,7 @@ import pytest
 from httpx import ASGITransport, AsyncClient
 
 from app.api.routes import discovery_routes
+from app.discovery.protocols import REQUIRED_PROTOCOL_FIELDS, protocol_content_digest
 from app.domain.types import (
     Candidate,
     CandidateStatus,
@@ -17,7 +19,7 @@ from app.domain.types import (
     StrategyName,
 )
 from app.main import create_app
-from tests.support.memory_store import InMemoryStore
+from tests.support.memory_store import InMemoryIdempotency, InMemoryStore
 
 
 @pytest.fixture
@@ -97,9 +99,23 @@ def _candidate(
 
 
 def _protocol_fields() -> dict[str, object]:
-    from tests.unit.test_protocols_validation import _complete_fields
-
-    return _complete_fields()
+    fields: dict[str, object] = {}
+    for group_fields in REQUIRED_PROTOCOL_FIELDS.values():
+        for name in group_fields:
+            fields[name] = f"{name}-value"
+    fields.update(
+        {
+            "claim_ids": [str(uuid.uuid4())],
+            "ablations": ["drop the identity field"],
+            "seeds": [11, 23],
+            "dollars": 120.0,
+            "smallest_useful_effect": 0.05,
+            "retry_ceiling": 2,
+            "numerical_tolerance": 0.01,
+            "decision_date": "2026-12-31",
+        }
+    )
+    return fields
 
 
 async def test_discovery_run_accepted_and_reserves_budget(
@@ -280,12 +296,13 @@ async def test_disposition_shortlist_with_comparison_routes_to_replication(
     snapshot = await _seed_snapshot(memory_store, project_id)
     candidate = _candidate(project_id, snapshot.id)
     await memory_store.candidates.create(candidate)
+    comparison_id = str(uuid.uuid4())
     response = await client.post(
         f"/v1/projects/{project_id}/candidates/{candidate.id}/dispositions",
         json={
             "decision": "shortlisted",
             "reason": "prior work is close but not equivalent",
-            "comparison_ids": [str(uuid.uuid4())],
+            "comparison_ids": [comparison_id],
         },
         headers=_headers(role="scientist"),
     )
@@ -298,7 +315,11 @@ async def test_disposition_shortlist_with_comparison_routes_to_replication(
     assert stored is not None and stored.status is CandidateStatus.SHORTLISTED
     events = await memory_store.audit.list_for(project_id, candidate.id)
     assert len(events) == 1
-    assert events[0].reason == "prior work is close but not equivalent"
+    assert events[0].prior_revision == 1
+    transition = json.loads(events[0].reason.split("transition=", 1)[1])
+    assert transition["new_revision"] == 2
+    assert transition["evidence_ids"] == [comparison_id]
+    assert transition["actor"] == "actor-1"
 
 
 async def test_disposition_duplicate_closes_candidate(
@@ -431,7 +452,7 @@ async def test_register_protocol_is_immutable_and_idempotent(
         cost_cap_usd=120.0,
     )
     await memory_store.protocols.create(protocol)
-    payload = {"approval_digest": "f" * 64, "authorized_ceiling_usd": 100.0}
+    payload = {"approval_digest": protocol_content_digest(protocol), "authorized_ceiling_usd": 100.0}
 
     denied = await client.post(
         f"/v1/projects/{project_id}/protocols/{protocol.id}/register",
@@ -504,3 +525,126 @@ async def test_register_unknown_protocol_is_404(
         headers=_headers(),
     )
     assert response.status_code == 404
+
+
+async def test_closed_candidate_cannot_reopen(
+    client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    snapshot = await _seed_snapshot(memory_store, project_id)
+    candidate = _candidate(project_id, snapshot.id, status=CandidateStatus.DUPLICATE)
+    await memory_store.candidates.create(candidate)
+    response = await client.post(
+        f"/v1/projects/{project_id}/candidates/{candidate.id}/dispositions",
+        json={"decision": "shortlisted", "reason": "reopen it"},
+        headers=_headers(role="scientist"),
+    )
+    assert response.status_code == 409
+    assert response.json()["code"] == "invalid_transition"
+    stored = await memory_store.candidates.get(project_id, candidate.id)
+    assert stored is not None and stored.status is CandidateStatus.DUPLICATE
+
+
+async def test_incomplete_protocol_cannot_register(
+    client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    fields = _protocol_fields()
+    del fields["independent_reviewer"]
+    created = await client.post(
+        f"/v1/projects/{project_id}/protocols",
+        json=fields,
+        headers=_headers(role="scientist", key="inc-1"),
+    )
+    assert created.status_code == 201
+    protocol_id = created.json()["protocol"]["id"]
+    response = await client.post(
+        f"/v1/projects/{project_id}/protocols/{protocol_id}/register",
+        json={"approval_digest": "a" * 64, "authorized_ceiling_usd": 5.0},
+        headers=_headers(key="inc-2"),
+    )
+    assert response.status_code == 422
+    assert response.json()["code"] == "protocol_incomplete"
+    assert response.json()["field"] == "independent_reviewer"
+
+
+async def test_reservation_is_deterministic_when_the_idempotency_cache_is_lost(
+    client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    snapshot = await _seed_snapshot(memory_store, project_id)
+    first = await client.post(
+        f"/v1/projects/{project_id}/discovery-runs",
+        json=_run_payload(snapshot.id),
+        headers=_headers(),
+    )
+    memory_store.idempotency = InMemoryIdempotency()
+    second = await client.post(
+        f"/v1/projects/{project_id}/discovery-runs",
+        json=_run_payload(snapshot.id),
+        headers=_headers(),
+    )
+    assert second.status_code == 202
+    assert second.json()["job_id"] == first.json()["job_id"]
+    assert len(memory_store.ledger.reservations) == 1
+    logs, _ = await memory_store.search_logs.list(project_id)
+    assert len(logs) == 1
+
+
+async def test_failed_job_record_releases_the_reservation(
+    client: AsyncClient,
+    memory_store: InMemoryStore,
+    project_id: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    snapshot = await _seed_snapshot(memory_store, project_id)
+
+    async def boom(record: object) -> None:
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(memory_store.search_logs, "create", boom)
+    with pytest.raises(RuntimeError):
+        await client.post(
+            f"/v1/projects/{project_id}/discovery-runs",
+            json=_run_payload(snapshot.id),
+            headers=_headers(),
+        )
+    assert memory_store.ledger.reservations == {}
+
+
+async def test_idempotency_is_project_scoped(
+    client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    other_project = uuid.uuid4()
+    snapshot_a = await _seed_snapshot(memory_store, project_id)
+    snapshot_b = await _seed_snapshot(memory_store, other_project)
+    first = await client.post(
+        f"/v1/projects/{project_id}/discovery-runs",
+        json=_run_payload(snapshot_a.id),
+        headers=_headers(),
+    )
+    second = await client.post(
+        f"/v1/projects/{other_project}/discovery-runs",
+        json=_run_payload(snapshot_b.id),
+        headers=_headers(),
+    )
+    assert first.status_code == 202
+    assert second.status_code == 202
+    assert first.json()["job_id"] != second.json()["job_id"]
+    assert len(memory_store.ledger.reservations) == 2
+
+
+async def test_candidates_snapshot_id_is_null_when_the_page_mixes_snapshots(
+    client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    snapshot_a = await _seed_snapshot(memory_store, project_id)
+    snapshot_b = await _seed_snapshot(memory_store, project_id)
+    await memory_store.candidates.create(_candidate(project_id, snapshot_a.id, score=10.0))
+    await memory_store.candidates.create(_candidate(project_id, snapshot_b.id, score=20.0))
+    mixed = await client.get(
+        f"/v1/projects/{project_id}/candidates", headers=_headers(role="reader")
+    )
+    assert mixed.json()["snapshot_id"] is None
+    filtered = await client.get(
+        f"/v1/projects/{project_id}/candidates",
+        params={"snapshot_id": str(snapshot_a.id)},
+        headers=_headers(role="reader"),
+    )
+    assert filtered.json()["snapshot_id"] == str(snapshot_a.id)

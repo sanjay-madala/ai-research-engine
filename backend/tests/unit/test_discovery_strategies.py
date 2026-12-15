@@ -142,6 +142,7 @@ def test_domain_transfer_requires_mapping_breakage_and_baseline() -> None:
             transfer=TransferMapping(
                 operation="iterative refinement",
                 constraints=("bounded memory",),
+                constraint_mapping={"bounded memory": "streaming updates"},
                 field_specific_terms=("protein folding",),
                 mapped_components=("refinement loop",),
                 breaking_components=(),
@@ -152,8 +153,24 @@ def test_domain_transfer_requires_mapping_breakage_and_baseline() -> None:
     )
     statuses = _statuses(hit)
     assert statuses["what_maps"] is CheckStatus.PASS
+    assert statuses["constraints_mapped"] is CheckStatus.PASS
     assert statuses["what_breaks"] is CheckStatus.UNKNOWN
     assert statuses["target_domain_baseline"] is CheckStatus.FAIL
+
+
+def test_domain_transfer_matches_by_operation_and_constraints() -> None:
+    unmapped = _hit(
+        _signals(
+            transfer=TransferMapping(
+                operation="iterative refinement",
+                constraints=("bounded memory", "no labels"),
+            )
+        ),
+        StrategyName.DOMAIN_TRANSFER,
+    )
+    assert _statuses(unmapped)["constraints_mapped"] is CheckStatus.FAIL
+    assert "bounded memory" in unmapped.checks[1].detail
+    assert "bounded memory" in unmapped.rationale
 
 
 def test_scale_dependence_needs_three_point_sweep_or_falsification() -> None:

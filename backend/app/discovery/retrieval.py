@@ -86,6 +86,12 @@ class LexicalRetriever:
         tokenized = {doc.doc_id: tokenize(doc.text) for doc in docs}
         n = len(tokenized)
         avg_len = sum(len(toks) for toks in tokenized.values()) / n
+        if avg_len == 0:
+            ordered = sorted(tokenized)
+            return tuple(
+                RetrievalHit(doc_id=doc_id, score=0.0, rank=rank)
+                for rank, doc_id in enumerate(ordered[:limit], start=1)
+            )
         df: Counter[str] = Counter()
         for toks in tokenized.values():
             for term in set(toks):
@@ -217,6 +223,8 @@ def fuse(
     selected: set[str] = set()
     cross_selected = 0
     for doc_id in eligible:
+        if len(selected) >= settings.max_candidates:
+            break
         doc = by_id[doc_id]
         if doc.domain != query.domain and cross_selected < settings.max_cross_domain:
             selected.add(doc_id)

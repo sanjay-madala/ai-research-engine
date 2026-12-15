@@ -173,13 +173,41 @@ class DomainTransfer:
         transfer = signals.transfer
         if transfer is None or not self.applies(signals):
             return None
+        unmapped = [c for c in transfer.constraints if c not in transfer.constraint_mapping]
+        if not transfer.constraints:
+            constraint_check = _check(
+                "constraints_mapped",
+                "Carry every constraint into the target domain.",
+                CheckStatus.PASS,
+                "no constraints declared",
+            )
+        elif unmapped:
+            constraint_check = _check(
+                "constraints_mapped",
+                "Carry every constraint into the target domain.",
+                CheckStatus.FAIL,
+                ", ".join(unmapped),
+            )
+        else:
+            constraint_check = _check(
+                "constraints_mapped",
+                "Carry every constraint into the target domain.",
+                CheckStatus.PASS,
+                ", ".join(transfer.constraint_mapping.values()),
+            )
+        rationale = (
+            f"Search '{transfer.operation}' by operation and constraints after removing "
+            "field-specific words."
+            if not transfer.constraints
+            else (
+                f"Search '{transfer.operation}' under constraints "
+                f"({', '.join(transfer.constraints)}) after removing field-specific words."
+            )
+        )
         return _hit(
             self.name,
             signals,
-            (
-                f"Search '{transfer.operation}' by operation and constraints after removing "
-                "field-specific words."
-            ),
+            rationale,
             [
                 _check(
                     "field_terms_removed",
@@ -187,6 +215,7 @@ class DomainTransfer:
                     CheckStatus.PASS if transfer.field_specific_terms else CheckStatus.UNKNOWN,
                     ", ".join(transfer.field_specific_terms),
                 ),
+                constraint_check,
                 _check(
                     "what_maps",
                     "Specify what maps to the target domain.",

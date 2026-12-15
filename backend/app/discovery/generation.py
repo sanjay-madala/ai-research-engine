@@ -15,6 +15,7 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from app.discovery.screening import MethodProfile, RejectionLog, TaskProfile, screen
 from app.domain.types import StrategyName
 
 REQUIRED_FIELDS = (
@@ -49,6 +50,8 @@ class ProposalDraft(BaseModel):
     failure_condition: str = ""
     minimal_experiment: str = ""
     evidence_ids: tuple[uuid.UUID, ...] = ()
+    method: MethodProfile | None = None
+    task: TaskProfile | None = None
 
 
 class GenerationIssue(BaseModel):
@@ -91,13 +94,30 @@ def _dedup_key(draft: ProposalDraft) -> tuple[str, ...]:
     )
 
 
-def generate_candidates(drafts: tuple[ProposalDraft, ...]) -> GenerationResult:
+def generate_candidates(
+    drafts: tuple[ProposalDraft, ...], rejection_log: RejectionLog | None = None
+) -> GenerationResult:
     issues: list[GenerationIssue] = []
     kept: dict[tuple[str, ...], GeneratedCandidate] = {}
     order: list[tuple[str, ...]] = []
     merged: dict[tuple[str, ...], list[str]] = {}
     evidence: dict[tuple[str, ...], list[uuid.UUID]] = {}
     for draft in drafts:
+        if draft.method is not None and draft.task is not None:
+            screening = screen(draft.method, draft.task)
+            if not screening.compatible:
+                for rejection in screening.rejections:
+                    recorded = (
+                        rejection_log.record(rejection) if rejection_log is not None else True
+                    )
+                    note = "" if recorded else " (previously rejected)"
+                    issues.append(
+                        GenerationIssue(
+                            field="incompatibility",
+                            message=f"{rejection.code}{note}: {rejection.detail}",
+                        )
+                    )
+                continue
         missing = [f for f in REQUIRED_FIELDS if not getattr(draft, f).strip()]
         if missing:
             issues.extend(

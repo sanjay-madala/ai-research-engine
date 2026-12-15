@@ -8,6 +8,7 @@ from app.discovery.generation import (
     generate_candidates,
     skeptic_pass,
 )
+from app.discovery.screening import MethodProfile, RejectionLog, TaskProfile
 from app.domain.types import StrategyName
 
 
@@ -110,3 +111,29 @@ def test_skeptic_flags_conflicting_prior_result() -> None:
     )
     assert review.recommendation == "revise"
     assert "Opposite Effect Paper" in review.strongest_objection
+
+
+def test_hard_incompatibility_is_screened_and_recorded_before_generation() -> None:
+    log = RejectionLog()
+    draft = _draft(
+        method=MethodProfile(name="streaming-summary", streaming=True),
+        task=TaskProfile(name="online-forecast", online=True),
+    )
+    first = generate_candidates((draft,), rejection_log=log)
+    assert first.candidates == ()
+    assert first.issues[0].field == "incompatibility"
+    assert len(log.entries()) == 1
+
+    second = generate_candidates((draft,), rejection_log=log)
+    assert second.candidates == ()
+    assert len(log.entries()) == 1
+    assert "previously rejected" in second.issues[0].message
+
+
+def test_compatible_method_and_task_still_generate() -> None:
+    draft = _draft(
+        method=MethodProfile(name="batch-summary"),
+        task=TaskProfile(name="offline-analysis"),
+    )
+    result = generate_candidates((draft,), rejection_log=RejectionLog())
+    assert len(result.candidates) == 1

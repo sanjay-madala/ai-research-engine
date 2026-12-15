@@ -114,6 +114,8 @@ def _coverage_gaps(coverage: SearchCoverage, prior_count: int) -> tuple[str, ...
     gaps: list[str] = []
     if coverage.search_date is None:
         gaps.append("search date missing")
+    if not coverage.searched_sources:
+        gaps.append("no sources searched")
     if coverage.missing_sources:
         gaps.append("missing sources: " + ", ".join(coverage.missing_sources))
     available = coverage.closest_works_available

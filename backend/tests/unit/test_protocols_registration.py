@@ -7,6 +7,7 @@ import pytest
 from app.discovery.protocols import (
     ProtocolRegistrationRequest,
     plan_registration,
+    protocol_content_digest,
 )
 from app.domain.errors import Conflict, InvalidScientificInput
 from app.domain.types import Protocol, ProtocolStatus, Provenance
@@ -33,8 +34,12 @@ def _protocol(status: ProtocolStatus = ProtocolStatus.DRAFT, approval_digest: st
 
 
 def test_registering_a_draft_makes_it_immutable() -> None:
+    protocol = _protocol()
     plan = plan_registration(
-        _protocol(), ProtocolRegistrationRequest(approval_digest="f" * 64, authorized_ceiling_usd=100.0)
+        protocol,
+        ProtocolRegistrationRequest(
+            approval_digest=protocol_content_digest(protocol), authorized_ceiling_usd=100.0
+        ),
     )
     assert plan.idempotent is False
     assert plan.protocol.status is ProtocolStatus.REGISTERED
@@ -44,17 +49,23 @@ def test_registering_a_draft_makes_it_immutable() -> None:
 
 
 def test_replaying_the_same_payload_is_idempotent() -> None:
-    request = ProtocolRegistrationRequest(approval_digest="f" * 64, authorized_ceiling_usd=100.0)
-    registered = plan_registration(_protocol(), request).protocol
+    protocol = _protocol()
+    request = ProtocolRegistrationRequest(
+        approval_digest=protocol_content_digest(protocol), authorized_ceiling_usd=100.0
+    )
+    registered = plan_registration(protocol, request).protocol
     replay = plan_registration(registered, request)
     assert replay.idempotent is True
     assert replay.protocol is registered
 
 
 def test_a_different_digest_conflicts() -> None:
+    protocol = _protocol()
     registered = plan_registration(
-        _protocol(),
-        ProtocolRegistrationRequest(approval_digest="f" * 64, authorized_ceiling_usd=100.0),
+        protocol,
+        ProtocolRegistrationRequest(
+            approval_digest=protocol_content_digest(protocol), authorized_ceiling_usd=100.0
+        ),
     ).protocol
     with pytest.raises(Conflict) as excinfo:
         plan_registration(
@@ -65,9 +76,11 @@ def test_a_different_digest_conflicts() -> None:
 
 
 def test_a_different_ceiling_conflicts() -> None:
+    protocol = _protocol()
+    digest = protocol_content_digest(protocol)
     registered = plan_registration(
-        _protocol(),
-        ProtocolRegistrationRequest(approval_digest="f" * 64, authorized_ceiling_usd=100.0),
+        protocol,
+        ProtocolRegistrationRequest(approval_digest=digest, authorized_ceiling_usd=100.0),
     ).protocol
     with pytest.raises(Conflict):
         plan_registration(
@@ -81,14 +94,55 @@ def test_digest_and_ceiling_are_required() -> None:
         plan_registration(_protocol(), ProtocolRegistrationRequest(authorized_ceiling_usd=10.0))
     assert digest.value.field == "approval_digest"
     with pytest.raises(InvalidScientificInput) as ceiling:
-        plan_registration(_protocol(), ProtocolRegistrationRequest(approval_digest="f" * 64))
+        plan_registration(
+            _protocol(),
+            ProtocolRegistrationRequest(approval_digest=protocol_content_digest(_protocol())),
+        )
     assert ceiling.value.field == "authorized_ceiling_usd"
 
 
 def test_negative_ceiling_is_rejected() -> None:
+    protocol = _protocol()
+    with pytest.raises(InvalidScientificInput) as excinfo:
+        plan_registration(
+            protocol,
+            ProtocolRegistrationRequest(
+                approval_digest=protocol_content_digest(protocol), authorized_ceiling_usd=-5.0
+            ),
+        )
+    assert excinfo.value.field == "authorized_ceiling_usd"
+
+
+def test_approval_digest_must_match_protocol_contents() -> None:
     with pytest.raises(InvalidScientificInput) as excinfo:
         plan_registration(
             _protocol(),
-            ProtocolRegistrationRequest(approval_digest="f" * 64, authorized_ceiling_usd=-5.0),
+            ProtocolRegistrationRequest(approval_digest="f" * 64, authorized_ceiling_usd=100.0),
         )
-    assert excinfo.value.field == "authorized_ceiling_usd"
+    assert excinfo.value.code == "approval_digest_mismatch"
+    assert excinfo.value.field == "approval_digest"
+
+
+def test_digest_of_a_different_protocol_is_rejected() -> None:
+    other = _protocol().model_copy(update={"primary_endpoint": "accuracy"})
+    with pytest.raises(InvalidScientificInput):
+        plan_registration(
+            _protocol(),
+            ProtocolRegistrationRequest(
+                approval_digest=protocol_content_digest(other), authorized_ceiling_usd=100.0
+            ),
+        )
+
+
+def test_sub_cent_ceiling_difference_is_not_idempotent() -> None:
+    protocol = _protocol()
+    digest = protocol_content_digest(protocol)
+    registered = plan_registration(
+        protocol,
+        ProtocolRegistrationRequest(approval_digest=digest, authorized_ceiling_usd=100.004),
+    ).protocol
+    with pytest.raises(Conflict):
+        plan_registration(
+            registered,
+            ProtocolRegistrationRequest(approval_digest=digest, authorized_ceiling_usd=100.0),
+        )

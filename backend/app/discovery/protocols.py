@@ -9,6 +9,7 @@ payload conflicts.
 from __future__ import annotations
 
 import hashlib
+import json
 import math
 import uuid
 from collections.abc import Mapping
@@ -293,8 +294,33 @@ class RegistrationPlan(BaseModel):
     idempotent: bool
 
 
+CONTENT_FIELDS: tuple[str, ...] = (
+    "hypothesis",
+    "protocol_version",
+    "primary_endpoint",
+    "controls",
+    "split_digest",
+    "seeds",
+    "analysis_plan",
+    "cost_cap_usd",
+)
+
+
+def protocol_content_digest(protocol: Protocol) -> str:
+    """Canonical digest of the scientific content the director signs.
+
+    Envelope fields (id, project, revision, timestamps, status) and the
+    approval digest itself are excluded so the digest is stable across
+    revisions of the same content.
+    """
+    payload = {name: getattr(protocol, name) for name in CONTENT_FIELDS}
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 def _effective_digest(approval_digest: str, ceiling: float) -> str:
-    return hashlib.sha256(f"{approval_digest}:{ceiling:.2f}".encode()).hexdigest()
+    canonical = json.dumps([approval_digest, ceiling], separators=(",", ":"))
+    return hashlib.sha256(canonical.encode()).hexdigest()
 
 
 def plan_registration(
@@ -331,6 +357,13 @@ def plan_registration(
     if protocol.status is ProtocolStatus.SUPERSEDED:
         raise Conflict(
             "invalid_state", "a superseded protocol cannot be registered", field="status"
+        )
+    expected = protocol_content_digest(protocol)
+    if request.approval_digest != expected:
+        raise InvalidScientificInput(
+            "approval_digest_mismatch",
+            "approval digest does not match the protocol contents",
+            field="approval_digest",
         )
     registered_at = utc_now()
     updated = protocol.model_copy(

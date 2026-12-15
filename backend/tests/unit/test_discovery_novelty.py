@@ -69,6 +69,13 @@ def test_inadequate_coverage_assigns_a_review_task() -> None:
     assert "closest works" in joined
 
 
+def test_zero_sources_searched_is_a_coverage_gap() -> None:
+    review = review_novelty(PROPOSAL, (_prior(),), _coverage(searched_sources=()))
+    assert review.label is NoveltyLabel.UNRESOLVED
+    assert review.review_task is not None
+    assert "no sources searched" in " ".join(review.review_task.reasons)
+
+
 def test_extension_of_prior_work_is_labelled() -> None:
     review = review_novelty(PROPOSAL, (_prior(extends_proposal=True),), _coverage())
     assert review.label is NoveltyLabel.EXTENSION

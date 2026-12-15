@@ -124,6 +124,24 @@ def test_settings_are_configurable() -> None:
     assert len(narrow.trace) <= 4
 
 
+def test_cross_domain_reservation_respects_max_candidates() -> None:
+    cross = [
+        _doc(f"memory compression cross {i}", family=f"cross-{i}", domain="biology")
+        for i in range(6)
+    ]
+    local = [_doc(f"memory compression local {i}", family=f"local-{i}") for i in range(6)]
+    settings = RetrievalSettings(hits_per_channel=40, max_candidates=3, max_cross_domain=5)
+    result = fuse(QUERY, (*cross, *local), DEFAULT_RETRIEVERS, settings=settings)
+    assert len(result.selected) == 3
+
+
+def test_empty_token_corpus_does_not_crash() -> None:
+    docs = (_doc("..."), _doc("!!!"))
+    hits = LexicalRetriever().retrieve(QUERY, docs, limit=2)
+    assert [h.rank for h in hits] == [1, 2]
+    assert all(h.score == 0.0 for h in hits)
+
+
 def test_default_settings_match_spec_7_2() -> None:
     settings = RetrievalSettings()
     assert settings.hits_per_channel == 20
