@@ -166,11 +166,18 @@ class LedgerReservationRow(Base):
 
 
 class IdempotencyRecordRow(Base):
+    """Project-scoped idempotency records (ruling R11).
+
+    ``response`` stays NULL while the owning request is in flight inside its
+    transaction; readers only ever see completed records.
+    """
+
     __tablename__ = "idempotency_records"
 
+    project_id: Mapped[uuid.UUID] = mapped_column(PGUUID(as_uuid=True), primary_key=True)
     key: Mapped[str] = mapped_column(Text, primary_key=True)
     request_digest: Mapped[str] = mapped_column(Text, nullable=False)
-    response: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False)
+    response: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
 
 

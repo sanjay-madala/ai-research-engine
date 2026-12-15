@@ -38,12 +38,17 @@ DATABASE_URL = os.environ.get(
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
 
 
-@pytest.fixture(scope="session", autouse=True)
-def migrated_database() -> Iterator[None]:
+@pytest.fixture(scope="session")
+def migration_config() -> Config:
     config = Config(str(BACKEND_ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(BACKEND_ROOT / "migrations"))
     config.set_main_option("sqlalchemy.url", DATABASE_URL)
-    command.upgrade(config, "head")
+    return config
+
+
+@pytest.fixture(scope="session", autouse=True)
+def migrated_database(migration_config: Config) -> Iterator[None]:
+    command.upgrade(migration_config, "head")
     yield
 
 
@@ -77,11 +82,9 @@ async def store(session_factory: async_sessionmaker[AsyncSession], tmp_path: Pat
 
 @pytest.fixture
 async def client(store: PostgresStore) -> AsyncIterator[AsyncClient]:
-    from app.api.routes import core_routes
     from app.main import create_app
 
     app = create_app()
-    app.include_router(core_routes.router, prefix="/v1")
     app.state.store = store
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as http_client:

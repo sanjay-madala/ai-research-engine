@@ -8,6 +8,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 
 import pytest
+from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -235,3 +236,71 @@ async def test_payload_keeps_full_record_shape(
     assert loaded is not None
     assert loaded.model_dump() == work.model_dump()
     assert isinstance(loaded.aliases, tuple)
+
+
+async def test_update_pins_created_at_to_the_stored_envelope(
+    store: PostgresStore, project_id: uuid.UUID, make_work: Callable[..., Work]
+) -> None:
+    work = await store.works.create(make_work())
+    rewritten = work.model_copy(
+        update={
+            "revision": 2,
+            "created_at": work.created_at - timedelta(days=1),
+            "updated_at": utc_now(),
+        }
+    )
+    await store.works.update(rewritten, 1)
+
+    stored = await store.works.get(project_id, work.id)
+    assert stored is not None
+    assert stored.created_at == work.created_at
+    items, _ = await store.works.list(project_id)
+    assert items[0].created_at == work.created_at
+
+
+async def test_audit_event_carries_the_request_correlation_id(
+    store: PostgresStore, project_id: uuid.UUID, make_work: Callable[..., Work]
+) -> None:
+    from app.store.postgres import correlation_scope
+
+    work = await store.works.create(make_work())
+    correlation_id = uuid.uuid4()
+    with correlation_scope(correlation_id):
+        await store.works.update(
+            work.model_copy(update={"revision": 2, "updated_at": utc_now()}), 1
+        )
+
+    events = await store.audit.list_for(project_id, work.id)
+    assert len(events) == 1
+    assert events[0].correlation_id == correlation_id
+
+
+async def test_migration_is_repeatable_after_downgrade(migration_config: Config) -> None:
+    from alembic import command
+
+    await asyncio.to_thread(command.downgrade, migration_config, "base")
+    await asyncio.to_thread(command.upgrade, migration_config, "head")
+    await asyncio.to_thread(command.upgrade, migration_config, "head")
+
+
+async def test_idempotency_get_put_is_project_scoped_and_strict(
+    store: PostgresStore, project_id: uuid.UUID
+) -> None:
+    from app.shared.idempotency import IdempotencyRecord
+
+    record = IdempotencyRecord(
+        project_id=project_id, key="key-1", request_digest="digest-1", response={"ok": True}
+    )
+    await store.idempotency.put(record)
+
+    assert await store.idempotency.get(project_id, "key-1") == record
+    assert await store.idempotency.get(uuid.uuid4(), "key-1") is None
+
+    await store.idempotency.put(record)  # identical replay is a no-op
+    with pytest.raises(Conflict) as excinfo:
+        await store.idempotency.put(
+            IdempotencyRecord(
+                project_id=project_id, key="key-1", request_digest="other", response={}
+            )
+        )
+    assert excinfo.value.code == "idempotency_conflict"

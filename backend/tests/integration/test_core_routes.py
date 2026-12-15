@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
+import pytest
 from httpx import AsyncClient
 
 from app.domain.types import Claim, Version, Work, utc_now
@@ -55,8 +58,8 @@ async def test_create_snapshot_seals_manifest_covering_permitted_records(
     assert body["sealed_at"] is not None
     coverage = body["coverage"]
     assert coverage["excluded_post_cutoff"] == 1
-    assert coverage["included"] >= 2
-    assert coverage["by_type"]["versions"] >= 1
+    assert coverage["included"] == 2
+    assert coverage["by_type"] == {"works": 1, "versions": 1}
 
     snapshot = await store.snapshots.get(project_id, uuid.UUID(body["snapshot_id"]))
     assert snapshot is not None
@@ -191,3 +194,85 @@ async def test_audit_returns_events_for_entity(
     assert events[0]["entity_id"] == str(work.id)
     assert events[0]["prior_revision"] == 1
     assert events[0]["operation"] == "update"
+
+
+async def test_concurrent_same_key_requests_seal_one_snapshot(
+    client: AsyncClient, store: PostgresStore, project_id: uuid.UUID
+) -> None:
+    body = {"mode": "live_discovery", "cutoff": None, "filters": {}, "rights_version": "rights-v1"}
+    first, second = await asyncio.gather(
+        client.post(snapshots_url(project_id), headers=HEADERS, json=body),
+        client.post(snapshots_url(project_id), headers=HEADERS, json=body),
+    )
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json() == second.json()
+    items, _ = await store.snapshots.list(project_id)
+    assert len(items) == 1
+
+
+async def test_idempotency_key_is_scoped_to_the_project(
+    client: AsyncClient, store: PostgresStore, project_id: uuid.UUID
+) -> None:
+    other_project = uuid.uuid4()
+    body = {"mode": "live_discovery", "cutoff": None, "filters": {}, "rights_version": "rights-v1"}
+
+    first = await client.post(snapshots_url(project_id), headers=HEADERS, json=body)
+    second = await client.post(snapshots_url(other_project), headers=HEADERS, json=body)
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json()["snapshot_id"] != second.json()["snapshot_id"]
+    items, _ = await store.snapshots.list(other_project)
+    assert len(items) == 1
+    assert items[0].project_id == other_project
+
+
+async def test_same_instant_with_different_offset_replays(
+    client: AsyncClient, store: PostgresStore, project_id: uuid.UUID
+) -> None:
+    first = await client.post(
+        snapshots_url(project_id),
+        headers=HEADERS,
+        json={"mode": "historical_replay", "cutoff": "2025-01-01T00:00:00Z"},
+    )
+    second = await client.post(
+        snapshots_url(project_id),
+        headers=HEADERS,
+        json={"mode": "historical_replay", "cutoff": "2025-01-01T01:00:00+01:00"},
+    )
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+    assert first.json() == second.json()
+    items, _ = await store.snapshots.list(project_id)
+    assert len(items) == 1
+
+
+async def test_failed_seal_rolls_back_snapshot_and_idempotency(
+    client: AsyncClient,
+    store: PostgresStore,
+    project_id: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def boom(session: Any, record: Any) -> None:
+        raise RuntimeError("snapshot write failed")
+
+    monkeypatch.setattr(store.snapshots, "create_in_session", boom)
+    with pytest.raises(RuntimeError):
+        await client.post(
+            snapshots_url(project_id),
+            headers=HEADERS,
+            json={"mode": "live_discovery"},
+        )
+
+    assert await store.idempotency.get(project_id, HEADERS["Idempotency-Key"]) is None
+    items, _ = await store.snapshots.list(project_id)
+    assert items == []
+
+    monkeypatch.undo()
+    retry = await client.post(
+        snapshots_url(project_id), headers=HEADERS, json={"mode": "live_discovery"}
+    )
+    assert retry.status_code == 201

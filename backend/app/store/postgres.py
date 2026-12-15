@@ -13,15 +13,17 @@ import base64
 import json
 import tempfile
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from typing import Any, cast
 
-from sqlalchemy import Table, and_, func, or_, select
+from sqlalchemy import Table, and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.domain.errors import (
@@ -56,6 +58,20 @@ AUDIT_TABLE: Table = cast(Table, AuditEventRow.__table__)
 _RESERVATION_ACTIVE = "active"
 _RESERVATION_SETTLED = "settled"
 _RESERVATION_RELEASED = "released"
+
+_REQUEST_CORRELATION: ContextVar[uuid.UUID | None] = ContextVar(
+    "request_correlation", default=None
+)
+
+
+@contextmanager
+def correlation_scope(correlation_id: uuid.UUID) -> Iterator[None]:
+    """Attribute audit events written in this context to one request."""
+    token = _REQUEST_CORRELATION.set(correlation_id)
+    try:
+        yield
+    finally:
+        _REQUEST_CORRELATION.reset(token)
 
 
 def _envelope_values(record: MutableRecord) -> dict[str, Any]:
@@ -143,14 +159,24 @@ class PostgresRepository[T: MutableRecord]:
     async def create(self, record: T) -> T:
         async with self._session_factory() as session:
             try:
-                await session.execute(self._table.insert().values(**self._insert_values(record)))
+                await self.create_in_session(session, record)
                 await session.commit()
-            except IntegrityError as exc:
+            except BaseException:
                 await session.rollback()
-                raise Conflict(
-                    "duplicate_record",
-                    f"{self._entity_type} {record.id} already exists or violates a unique key",
-                ) from exc
+                raise
+        return record
+
+    async def create_in_session(self, session: AsyncSession, record: T) -> T:
+        """Insert inside a caller-owned transaction (no commit)."""
+        try:
+            await session.execute(
+                self._table.insert().values(**self._insert_values(record))
+            )
+        except IntegrityError as exc:
+            raise Conflict(
+                "duplicate_record",
+                f"{self._entity_type} {record.id} already exists or violates a unique key",
+            ) from exc
         return record
 
     async def get(self, project_id: uuid.UUID, record_id: uuid.UUID) -> T | None:
@@ -183,9 +209,12 @@ class PostgresRepository[T: MutableRecord]:
             current = self._model_cls.model_validate(row.payload)
             if row.revision != expected_revision:
                 raise RevisionConflict(self._entity_type, expected_revision, row.revision)
+            # Envelope columns are indexed copies of the payload (R8): pin
+            # created_at so column and payload can never diverge.
+            pinned: T = record.model_copy(update={"created_at": current.created_at})
             if self._update_guard is not None:
-                self._update_guard(current, record)
-            if record.revision != expected_revision + 1:
+                self._update_guard(current, pinned)
+            if pinned.revision != expected_revision + 1:
                 raise Conflict(
                     "invalid_revision",
                     "update must advance revision by one",
@@ -194,30 +223,35 @@ class PostgresRepository[T: MutableRecord]:
             await session.execute(
                 self._table.update()
                 .where(
-                    self._table.c.id == record.id,
-                    self._table.c.project_id == record.project_id,
+                    self._table.c.id == pinned.id,
+                    self._table.c.project_id == pinned.project_id,
                 )
-                .values(**self._update_values(record))
+                .values(**self._update_values(pinned))
             )
             await _insert_audit(
                 session,
                 AuditEvent(
-                    project_id=record.project_id,
-                    actor=record.actor,
-                    provenance=record.provenance,
+                    project_id=pinned.project_id,
+                    actor=pinned.actor,
+                    provenance=pinned.provenance,
                     entity_type=self._entity_type,
-                    entity_id=record.id,
+                    entity_id=pinned.id,
                     prior_revision=expected_revision,
                     operation="update",
                     reason=f"{self._entity_type.lower()}.update",
-                    correlation_id=uuid.uuid4(),
+                    correlation_id=_REQUEST_CORRELATION.get() or uuid.uuid4(),
                 ),
             )
-        return record
+        return pinned
 
-    async def list(
-        self, project_id: uuid.UUID, cursor: str | None = None, limit: int = 50
+    async def list_in_session(
+        self,
+        session: AsyncSession,
+        project_id: uuid.UUID,
+        cursor: str | None = None,
+        limit: int = 50,
     ) -> tuple[list[T], str | None]:
+        """Page inside a caller-owned session, for a consistent multi-read cut."""
         if limit < 1:
             raise InvalidScientificInput("invalid_limit", "limit must be positive", field="limit")
         statement = select(
@@ -238,13 +272,19 @@ class PostgresRepository[T: MutableRecord]:
             self._table.c.created_at, self._table.c.id
         ).limit(limit + 1)
 
-        async with self._session_factory() as session:
-            rows = (await session.execute(statement)).all()
+        rows = (await session.execute(statement)).all()
 
         page = rows[:limit]
         has_more = len(rows) > limit
         next_cursor = encode_cursor(page[-1].created_at, page[-1].id) if has_more else None
         return [self._model_cls.model_validate(row.payload) for row in page], next_cursor
+
+    async def list(
+        self, project_id: uuid.UUID, cursor: str | None = None, limit: int = 50
+    ) -> tuple[list[T], str | None]:
+        async with self._session_factory() as session:
+            return await self.list_in_session(session, project_id, cursor, limit)
+
 
 
 class PostgresAuditLog:
@@ -383,8 +423,28 @@ class PostgresLedger:
                     f"reservation {reservation_id} is {row.status}",
                     field="reservation_id",
                 )
+            actual = Decimal(str(actual_cost))
+            # Lock the budget row exactly like reserve so the ceiling check
+            # below cannot interleave with another reservation.
+            await session.execute(
+                pg_insert(LedgerBudgetRow)
+                .values(project_id=row.project_id, ceiling_usd=self._default_ceiling)
+                .on_conflict_do_nothing(index_elements=["project_id"])
+            )
+            ceiling = (
+                await session.execute(
+                    select(LedgerBudgetRow.ceiling_usd)
+                    .where(LedgerBudgetRow.project_id == row.project_id)
+                    .with_for_update()
+                )
+            ).scalar_one()
+            committed = await self._committed(session, row.project_id)
+            # `committed` still counts this reservation at its reserved
+            # amount; settlement replaces that with the measured cost.
+            if Decimal(str(ceiling)) - (committed - Decimal(str(row.amount))) < actual:
+                raise BudgetConflict()
             row.status = _RESERVATION_SETTLED
-            row.actual_cost = Decimal(str(actual_cost))
+            row.actual_cost = actual
             row.updated_at = utc_now()
             entry = LedgerEntry.model_validate(row.entry)
         return entry.model_copy(update={"actual_cost": actual_cost})
@@ -400,6 +460,18 @@ class PostgresLedger:
             ).scalar_one_or_none()
             if row is None or row.status != _RESERVATION_ACTIVE:
                 return
+            # Same lock order as reserve/settle so releases serialize with
+            # ceiling decisions too.
+            await session.execute(
+                pg_insert(LedgerBudgetRow)
+                .values(project_id=row.project_id, ceiling_usd=self._default_ceiling)
+                .on_conflict_do_nothing(index_elements=["project_id"])
+            )
+            await session.execute(
+                select(LedgerBudgetRow.ceiling_usd)
+                .where(LedgerBudgetRow.project_id == row.project_id)
+                .with_for_update()
+            )
             row.status = _RESERVATION_RELEASED
             row.updated_at = utc_now()
 
@@ -420,53 +492,148 @@ class PostgresLedger:
 
 
 class PostgresIdempotency:
-    """Durable idempotency records.
+    """Durable, project-scoped idempotency (ruling R11).
 
-    The frozen ``IdempotencyGuard`` protocol is synchronous while PostgreSQL
-    access is asynchronous, so async callers use ``aget``/``aput``; the
-    synchronous protocol methods are served from a process-local write-through
-    cache.
+    ``get``/``put`` implement the frozen async contract. ``run_once`` is the
+    atomic variant used by routes: the key is reserved first inside one
+    repeatable-read transaction that also runs the side effect and stores the
+    response, so concurrent replays can neither duplicate the effect nor observe
+    a half-written response.
     """
 
     def __init__(self, session_factory: SessionFactory) -> None:
         self._session_factory = session_factory
-        self._cache: dict[str, IdempotencyRecord] = {}
 
-    def get(self, key: str) -> IdempotencyRecord | None:
-        return self._cache.get(key)
-
-    def put(self, record: IdempotencyRecord) -> None:
-        self._cache.setdefault(record.key, record)
-
-    async def aget(self, key: str) -> IdempotencyRecord | None:
+    async def get(self, project_id: uuid.UUID, key: str) -> IdempotencyRecord | None:
         async with self._session_factory() as session:
             row = (
                 await session.execute(
                     select(
                         IdempotencyRecordRow.request_digest, IdempotencyRecordRow.response
-                    ).where(IdempotencyRecordRow.key == key)
+                    ).where(
+                        IdempotencyRecordRow.project_id == project_id,
+                        IdempotencyRecordRow.key == key,
+                        IdempotencyRecordRow.response.is_not(None),
+                    )
                 )
             ).first()
         if row is None:
             return None
         return IdempotencyRecord(
-            key=key, request_digest=row.request_digest, response=row.response
+            project_id=project_id,
+            key=key,
+            request_digest=row.request_digest,
+            response=row.response,
         )
 
-    async def aput(self, record: IdempotencyRecord) -> None:
-        async with self._session_factory() as session:
-            await session.execute(
-                pg_insert(IdempotencyRecordRow)
-                .values(
-                    key=record.key,
-                    request_digest=record.request_digest,
-                    response=record.response,
-                    created_at=utc_now(),
+    async def put(self, record: IdempotencyRecord) -> None:
+        async with self._session_factory() as session, session.begin():
+            inserted = (
+                await session.execute(
+                    pg_insert(IdempotencyRecordRow)
+                    .values(
+                        project_id=record.project_id,
+                        key=record.key,
+                        request_digest=record.request_digest,
+                        response=record.response,
+                        created_at=utc_now(),
+                    )
+                    .on_conflict_do_nothing(index_elements=["project_id", "key"])
+                    .returning(IdempotencyRecordRow.key)
                 )
-                .on_conflict_do_nothing(index_elements=["key"])
-            )
-            await session.commit()
-        self._cache.setdefault(record.key, record)
+            ).first()
+            if inserted is not None:
+                return
+            existing_digest = (
+                await session.execute(
+                    select(IdempotencyRecordRow.request_digest).where(
+                        IdempotencyRecordRow.project_id == record.project_id,
+                        IdempotencyRecordRow.key == record.key,
+                    )
+                )
+            ).scalar_one_or_none()
+            if existing_digest is not None and existing_digest != record.request_digest:
+                raise Conflict(
+                    "idempotency_conflict",
+                    "Idempotency-Key was reused with a different request",
+                    field="Idempotency-Key",
+                )
+
+    async def run_once(
+        self,
+        project_id: uuid.UUID,
+        key: str,
+        request_digest: str,
+        action: Callable[[AsyncSession], Awaitable[dict[str, Any]]],
+    ) -> dict[str, Any]:
+        """Run ``action`` exactly once per (project, key) and return its response."""
+        for _attempt in range(3):
+            try:
+                async with self._session_factory() as session, session.begin():
+                    # One snapshot for the whole action: the manifest is a
+                    # consistent cut, and the snapshot row commits atomically
+                    # with the idempotency record.
+                    await session.execute(
+                        text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+                    )
+                    inserted = (
+                        await session.execute(
+                            pg_insert(IdempotencyRecordRow)
+                            .values(
+                                project_id=project_id,
+                                key=key,
+                                request_digest=request_digest,
+                                response=None,
+                                created_at=utc_now(),
+                            )
+                            .on_conflict_do_nothing(index_elements=["project_id", "key"])
+                            .returning(IdempotencyRecordRow.key)
+                        )
+                    ).first()
+                    if inserted is not None:
+                        response = await action(session)
+                        await session.execute(
+                            update(IdempotencyRecordRow)
+                            .where(
+                                IdempotencyRecordRow.project_id == project_id,
+                                IdempotencyRecordRow.key == key,
+                            )
+                            .values(response=response)
+                        )
+                        return response
+            except DBAPIError as exc:
+                if not _is_serialization_failure(exc):
+                    raise
+                # A concurrent request committed the key after our snapshot;
+                # retry: the next pass either inserts or reads its outcome.
+                continue
+
+            # Another request owns the key. Its transaction has committed (the
+            # conflicting insert waited for it), so read the stored outcome in
+            # a fresh transaction where the row is visible.
+            stored = await self.get(project_id, key)
+            if stored is None:
+                continue
+            if stored.request_digest != request_digest:
+                raise Conflict(
+                    "idempotency_conflict",
+                    "Idempotency-Key was reused with a different request",
+                    field="Idempotency-Key",
+                )
+            return stored.response
+        raise Conflict(
+            "idempotency_contended",
+            "could not reserve the Idempotency-Key, retry the request",
+            field="Idempotency-Key",
+        )
+
+
+def _is_serialization_failure(exc: DBAPIError) -> bool:
+    original = exc.orig
+    sqlstate = getattr(original, "sqlstate", None) or getattr(
+        getattr(original, "__cause__", None), "sqlstate", None
+    )
+    return sqlstate == "40001" or "could not serialize access" in str(exc).lower()
 
 
 def _version_identity(version: Version) -> Mapping[str, Any]:
