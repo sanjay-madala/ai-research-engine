@@ -1,0 +1,2 @@
+{"forum_id": "paper-1003", "review_id": "r-1003-1", "title": "A theory of warm-started optimization", "authors": ["D. Novak"], "year": 2020, "domain": "theory", "decision": "Accept (Poster)", "rating": 6, "summary": "Clean proof for the convex case."}
+{"forum_id": "paper-1004", "review_id": "r-1004-1", "title": "Batch size scaling in reinforcement learning", "authors": ["E. Park", "F. Silva"], "year": 2021, "domain": "rl", "decision": "Withdrawn by authors", "rating": 2, "summary": "Experiments look preliminary."}

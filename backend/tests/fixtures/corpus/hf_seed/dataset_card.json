@@ -1,0 +1,22 @@
+{
+  "dataset": "Vidushee/iclr-rejected-papers-with-code-1k",
+  "revision": "9f2c0a1d4e",
+  "unique_forum_ids": 4,
+  "record_count": 5,
+  "files": [
+    {
+      "path": "reviews_0001.jsonl",
+      "sha256": "dd702359bfb0faecf9a9befbf82ea2facbe2fef69cbe5134cb0aaa0b36649c69",
+      "records": 3
+    },
+    {
+      "path": "reviews_0002.jsonl",
+      "sha256": "793c7b3242dcd08f21215624c3ccfbd601fc7a8f1f3493b015a7d1822c5ce584",
+      "records": 2
+    }
+  ],
+  "code_files": [
+    {"forum_id": "paper-1001", "path": "code/paper-1001.zip"},
+    {"forum_id": "paper-1002", "path": "code/paper-1002.zip"}
+  ]
+}
