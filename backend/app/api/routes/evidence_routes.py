@@ -188,11 +188,16 @@ async def adjudicate_relation(
         )
     request_digest = hashlib.sha256(
         json.dumps(
-            {"relation_id": str(relation_id), "body": body.model_dump(mode="json")},
+            {
+                "relation_id": str(relation_id),
+                "body": body.model_dump(mode="json"),
+                "actor": actor,
+                "expected_revision": expected_revision,
+            },
             sort_keys=True,
         ).encode("utf-8")
     ).hexdigest()
-    cached = store.idempotency.get(idempotency_key)
+    cached = await store.idempotency.get(project_id, idempotency_key)
     if cached is not None:
         if cached.request_digest != request_digest:
             raise Conflict(
@@ -255,9 +260,12 @@ async def adjudicate_relation(
         "relation": updated.model_dump(mode="json"),
         "stale_dependants": stale,
     }
-    store.idempotency.put(
+    await store.idempotency.put(
         IdempotencyRecord(
-            key=idempotency_key, request_digest=request_digest, response=response
+            project_id=project_id,
+            key=idempotency_key,
+            request_digest=request_digest,
+            response=response,
         )
     )
     return response

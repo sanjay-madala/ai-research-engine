@@ -412,3 +412,62 @@ async def test_adjudication_requires_an_idempotency_key(
     )
     assert response.status_code == 403
     assert response.json()["code"] == "missing_idempotency_key"
+
+
+async def test_replay_by_a_different_actor_conflicts(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    relation = await memory_store.relations.create(
+        _relation(project_id, uuid.uuid4(), RelationPredicate.DEPENDS_ON, uuid.uuid4())
+    )
+    payload = {"verdict": "verified", "reason": "ok", "evidence_ids": []}
+    first = await evidence_client.post(
+        f"/v1/projects/{project_id}/relations/{relation.id}/adjudications",
+        headers={
+            "X-Actor": "curator-1",
+            "X-Role": "curator",
+            "Idempotency-Key": "adj-actor",
+            "If-Match-Revision": "1",
+        },
+        json=payload,
+    )
+    assert first.status_code == 200
+    second = await evidence_client.post(
+        f"/v1/projects/{project_id}/relations/{relation.id}/adjudications",
+        headers={
+            "X-Actor": "curator-2",
+            "X-Role": "curator",
+            "Idempotency-Key": "adj-actor",
+            "If-Match-Revision": "1",
+        },
+        json=payload,
+    )
+    assert second.status_code == 409
+    assert second.json()["code"] == "idempotency_conflict"
+
+
+async def test_replay_with_a_different_revision_header_conflicts(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    relation = await memory_store.relations.create(
+        _relation(project_id, uuid.uuid4(), RelationPredicate.DEPENDS_ON, uuid.uuid4())
+    )
+    payload = {"verdict": "verified", "reason": "ok", "evidence_ids": []}
+    base_headers = {
+        "X-Actor": "curator-1",
+        "X-Role": "curator",
+        "Idempotency-Key": "adj-revision",
+    }
+    first = await evidence_client.post(
+        f"/v1/projects/{project_id}/relations/{relation.id}/adjudications",
+        headers={**base_headers, "If-Match-Revision": "1"},
+        json=payload,
+    )
+    assert first.status_code == 200
+    second = await evidence_client.post(
+        f"/v1/projects/{project_id}/relations/{relation.id}/adjudications",
+        headers={**base_headers, "If-Match-Revision": "2"},
+        json=payload,
+    )
+    assert second.status_code == 409
+    assert second.json()["code"] == "idempotency_conflict"
