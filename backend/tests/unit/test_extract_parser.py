@@ -4,7 +4,7 @@ import hashlib
 
 import pytest
 
-from app.extract.parser import FixtureTextParser, ParsedDocument, UnsupportedFormat
+from app.extract.parser import FixtureTextParser, ParsedDocument, UnsupportedFormat, text_digest
 
 MD = """# A Study of Things
 
@@ -107,3 +107,17 @@ def test_locate_resolves_a_snippet_to_offsets() -> None:
     assert span is not None
     assert doc.text[span.start : span.end] == "improves accuracy by 3 pp"
     assert doc.locate("not in the document") is None
+
+
+def test_table_and_equation_offsets_resolve_to_their_digests() -> None:
+    doc = _parse()
+    assert doc.tables and doc.equations
+    for table in doc.tables:
+        assert text_digest(doc.text[table.offset.start : table.offset.end]) == table.digest
+    for equation in doc.equations:
+        assert text_digest(doc.text[equation.offset.start : equation.offset.end]) == equation.digest
+
+
+def test_unterminated_equation_environment_is_a_clear_error() -> None:
+    with pytest.raises(ValueError):
+        FixtureTextParser().parse("v1", "\\begin{equation}\nx = 1\n")

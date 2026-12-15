@@ -300,14 +300,13 @@ class FixtureTextParser:
                         len(lines[block[0]]) - len(lines[block[0]].lstrip())
                     )
                     end = line_starts[block[-1]] + len(lines[block[-1]].rstrip("\r\n"))
-                    canonical = "\n".join("|".join(row) for row in rows)
                     builder.tables.append(
                         Table(
                             index=len(builder.tables),
                             header=header,
                             rows=body,
                             offset=OffsetSpan(start, end),
-                            digest=text_digest(canonical),
+                            digest=text_digest(content[start:end]),
                         )
                     )
                 index += 1
@@ -324,6 +323,8 @@ class FixtureTextParser:
                     closing = f"\\end{{{environment}}}"
                     while closing not in lines[index]:
                         index += 1
+                        if index >= len(lines):
+                            raise ValueError("unterminated equation environment")
                         block.append(index)
                 elif single_line:
                     pass
@@ -358,7 +359,7 @@ class FixtureTextParser:
                         index=len(builder.equations),
                         text=inner,
                         offset=OffsetSpan(start, end),
-                        digest=text_digest(inner),
+                        digest=text_digest(raw_text),
                     )
                 )
                 index += 1
