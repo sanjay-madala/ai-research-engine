@@ -42,6 +42,10 @@ class FakeAdapter:
         self._cursor = cursor
         self._retrieved_at = NOW
 
+    @property
+    def retrieved_at(self) -> datetime:
+        return self._retrieved_at
+
     async def discover(self, cursor: str | None = None) -> str:
         self._record(PAYLOAD, "rev-7", "cursor-2")
         return "discovered"

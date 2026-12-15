@@ -184,6 +184,9 @@ class Adapter(Protocol):
     source_name: str
     adapter_version: str
 
+    @property
+    def retrieved_at(self) -> datetime: ...
+
     async def discover(self, cursor: str | None = None) -> DiscoveryPage: ...
 
     async def fetch_metadata(self, external_id: str) -> RawRecord: ...
