@@ -10,10 +10,11 @@ from __future__ import annotations
 import hashlib
 from collections.abc import Callable
 from pathlib import Path
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from pydantic import BaseModel, Field
 
+from app.domain.types import DecisionCategory, DecisionLabelSource
 from app.ingest.adapter import Adapter
 from app.ingest.arxiv import ArxivAdapter
 from app.ingest.code_data import CodeDataAdapter
@@ -94,3 +95,44 @@ class FixtureCorpus:
         if adapter_type is None:
             raise UnknownSourceError(source, tuple(sorted(self.ADAPTERS)))
         return adapter_type(self.source_root(source))
+
+
+class FixtureReview(BaseModel):
+    reviewer: str = Field(min_length=1)
+    rating: int = Field(ge=1, le=10)
+    stance: Literal["positive", "negative", "mixed"]
+    claim: str = Field(min_length=1)
+    text: str = Field(min_length=1)
+
+
+class FixtureRecord(BaseModel):
+    record_id: str = Field(min_length=1)
+    forum_id: str = Field(min_length=1)
+    family_id: str = Field(min_length=1)
+    year: int = Field(ge=2018)
+    domain: str = Field(min_length=1)
+    decision: DecisionCategory
+    label_source: DecisionLabelSource
+    has_code: bool
+    versions: tuple[str, ...] = Field(min_length=1)
+    reviews: tuple[FixtureReview, ...] = ()
+    replies: tuple[str, ...] = ()
+    table_status: Literal["ok", "unreadable", "missing"] = "ok"
+    numbers_status: Literal["ok", "conflicting", "missing"] = "ok"
+
+
+class StratifiedFixture(BaseModel):
+    schema_version: str
+    seed: int
+    streams: dict[str, int]
+    record_count: int = Field(ge=0)
+    records: tuple[FixtureRecord, ...] = ()
+
+
+def load_stratified_fixture(path: Path) -> StratifiedFixture:
+    fixture = StratifiedFixture.model_validate_json(path.read_bytes())
+    if fixture.record_count != len(fixture.records):
+        raise ValueError(
+            f"fixture manifest says {fixture.record_count} records, found {len(fixture.records)}"
+        )
+    return fixture
