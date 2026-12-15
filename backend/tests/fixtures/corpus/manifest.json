@@ -1,0 +1,36 @@
+{
+  "dataset": "secondlook-slice-1-corpus",
+  "revision": "fixture-2026-12-16",
+  "sources": {
+    "hf_seed": {
+      "revision": "9f2c0a1d4e",
+      "path": "hf_seed",
+      "manifest_digest": "679a5f27bb1b0073b94c252978fe9cd4eef595296e250de0db5d90f8f8a2a32a"
+    },
+    "openreview": {
+      "revision": "796ee7489670",
+      "path": "openreview",
+      "manifest_digest": "796ee74896700ed861a5e33574fce5ab0df6aac35401d5e9dc44a0b8aa947afa"
+    },
+    "arxiv": {
+      "revision": "bac8300e8470",
+      "path": "arxiv",
+      "manifest_digest": "bac8300e847047cfc7b0c1723389db05ca693add24b97919c8511b564e640578"
+    },
+    "openalex": {
+      "revision": "f6b7fd144891",
+      "path": "openalex",
+      "manifest_digest": "f6b7fd144891c3b07d0cbb4c0311eb12e7e28bea0924acc4272465a96433501c"
+    },
+    "code_data": {
+      "revision": "694f252970d2",
+      "path": "code_data",
+      "manifest_digest": "694f252970d210ad67901bc88d8f36e31e3a26a704efb4d76474ec6f55e5b2d4"
+    },
+    "manual": {
+      "revision": "a38b7a85ff81",
+      "path": "manual",
+      "manifest_digest": "a38b7a85ff81b01cc93588d63233df42f98f5d5cd17464d0308a9b755379fe65"
+    }
+  }
+}
