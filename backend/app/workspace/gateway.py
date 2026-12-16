@@ -14,7 +14,7 @@ import os
 import re
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import httpx
@@ -26,6 +26,7 @@ from app.workspace.base import (
     Usage,
     verify_references,
 )
+from app.workspace.tokens import counter_for
 
 API_KEY_ENV = "SL_MODEL_API_KEY"
 DEFAULT_BASE_URL = "https://api.openai.com/v1"
@@ -46,8 +47,12 @@ class UnapprovedModel(GatewayError):
     """The model registration has not been approved for use."""
 
 
-class UnknownPriceVersion(GatewayError):
-    """No price table entry exists for the registration's price version."""
+class UnknownModelPrice(GatewayError):
+    """No price table entry exists for this model at this price version."""
+
+
+class ModelLimitExceeded(GatewayError):
+    """A request or its usage exceeds the registration's declared limits."""
 
 
 class SchemaViolation(GatewayError):
@@ -74,17 +79,29 @@ class ModelPrice:
     output_per_million: float
 
 
-PRICE_TABLE: Mapping[str, ModelPrice] = {
-    "2026-12-01": ModelPrice(input_per_million=3.0, output_per_million=15.0),
-}
+PriceTable = Mapping[tuple[str, str], ModelPrice]
+
+PRICE_TABLE: PriceTable = {}
+"""Prices are registered per (model ID, price version); an unregistered pair fails closed.
+
+The repository ships no real prices: a deployment registers its approved schedule
+and passes it to :class:`OpenAICompatibleGateway`, or installs it here.
+"""
 
 
-def price_for(price_version: str, input_tokens: int, output_tokens: int) -> float:
-    price = PRICE_TABLE.get(price_version)
+def price_for(
+    model_id: str,
+    price_version: str,
+    input_tokens: int,
+    output_tokens: int,
+    prices: PriceTable = PRICE_TABLE,
+) -> float:
+    price = prices.get((model_id, price_version))
     if price is None:
-        known = ", ".join(sorted(PRICE_TABLE)) or "none"
-        raise UnknownPriceVersion(
-            f"no price registered for version {price_version!r}; known versions: {known}"
+        known = ", ".join(f"{model}@{version}" for model, version in sorted(prices))
+        raise UnknownModelPrice(
+            f"no price registered for model {model_id!r} at price version "
+            f"{price_version!r}; known: {known or 'none'}"
         )
     return (
         input_tokens * price.input_per_million + output_tokens * price.output_per_million
@@ -236,6 +253,23 @@ def verify_structured_references(
     verify_references(references, allowed)
 
 
+def _repair_prompt(prompt: str, invalid: str, error: SchemaViolation) -> str:
+    return (
+        f"{prompt}\n\n"
+        f"Your previous reply was rejected by schema validation: {error}\n"
+        f"Previous reply:\n{invalid}\n"
+        "Reply again with only valid JSON matching the requested schema."
+    )
+
+
+def _add_usage(first: Usage, second: Usage) -> Usage:
+    return Usage(
+        input_tokens=first.input_tokens + second.input_tokens,
+        output_tokens=first.output_tokens + second.output_tokens,
+        cost_usd=first.cost_usd + second.cost_usd,
+    )
+
+
 class OpenAICompatibleGateway:
     """OpenAI-compatible chat-completions adapter with usage accounting."""
 
@@ -250,6 +284,7 @@ class OpenAICompatibleGateway:
         timeout_seconds: float = 60.0,
         sleep: Callable[[float], None] = time.sleep,
         client: httpx.Client | None = None,
+        prices: PriceTable | None = None,
     ) -> None:
         self.registration = registration
         self.base_url = base_url.rstrip("/")
@@ -259,6 +294,7 @@ class OpenAICompatibleGateway:
         self.timeout_seconds = timeout_seconds
         self.sleep = sleep
         self.client = client
+        self.prices = PRICE_TABLE if prices is None else prices
 
     @property
     def endpoint(self) -> str:
@@ -266,19 +302,42 @@ class OpenAICompatibleGateway:
 
     def complete(self, request: TaskRequest) -> TaskResponse:
         api_key = self._checked_api_key()
-        data = self._post(self._payload(request), api_key)
+        payload = self._payload(request)
+        self._check_request_limits(request, payload)
+        data = self._post(payload, api_key)
         text, usage = self._read_completion(data)
-        structured = (
-            parse_structured(text, request.response_schema)
-            if request.response_schema is not None
-            else None
-        )
+        structured = None
+        if request.response_schema is not None:
+            text, usage, structured = self._structured_completion(
+                request, text, usage, api_key
+            )
+        self._check_reported_usage(usage)
         return TaskResponse(
             text=text,
             structured=structured,
             usage=usage,
             model_revision=self.registration.revision,
         )
+
+    def _structured_completion(
+        self,
+        request: TaskRequest,
+        text: str,
+        usage: Usage,
+        api_key: str,
+    ) -> tuple[str, Usage, dict[str, object]]:
+        """Parse, allowing the single repair attempt spec section 9 permits."""
+        assert request.response_schema is not None
+        try:
+            return text, usage, parse_structured(text, request.response_schema)
+        except SchemaViolation as error:
+            repair = replace(request, prompt=_repair_prompt(request.prompt, text, error))
+            payload = self._payload(repair)
+            self._check_request_limits(repair, payload)
+            data = self._post(payload, api_key)
+            repaired_text, repaired_usage = self._read_completion(data)
+            structured = parse_structured(repaired_text, request.response_schema)
+            return repaired_text, _add_usage(usage, repaired_usage), structured
 
     def complete_checked(
         self,
@@ -302,6 +361,40 @@ class OpenAICompatibleGateway:
         if not api_key:
             raise MissingAPIKey(f"{API_KEY_ENV} is not set; live model calls are disabled")
         return api_key
+
+    def _check_request_limits(
+        self, request: TaskRequest, payload: Mapping[str, Any]
+    ) -> None:
+        """Enforce the registered provider limits before spending a call."""
+        if request.max_output_tokens > self.registration.max_output:
+            raise ModelLimitExceeded(
+                f"requested output budget {request.max_output_tokens} exceeds the "
+                f"registered maximum output {self.registration.max_output} for "
+                f"{self.registration.model_id}"
+            )
+        counter = counter_for(self.registration.tokenizer)
+        estimated = counter.count(json.dumps(payload, sort_keys=True))
+        if estimated > self.registration.usable_input:
+            raise ModelLimitExceeded(
+                f"request needs about {estimated} input tokens, above the registered "
+                f"usable input {self.registration.usable_input} for "
+                f"{self.registration.model_id}"
+            )
+
+    def _check_reported_usage(self, usage: Usage) -> None:
+        """Enforce the registered provider limits on the provider's own token counts."""
+        if usage.input_tokens > self.registration.usable_input:
+            raise ModelLimitExceeded(
+                f"provider reported {usage.input_tokens} input tokens, above the "
+                f"registered usable input {self.registration.usable_input} for "
+                f"{self.registration.model_id}"
+            )
+        if usage.output_tokens > self.registration.max_output:
+            raise ModelLimitExceeded(
+                f"provider reported {usage.output_tokens} output tokens, above the "
+                f"registered maximum output {self.registration.max_output} for "
+                f"{self.registration.model_id}"
+            )
 
     def _payload(self, request: TaskRequest) -> dict[str, Any]:
         payload: dict[str, Any] = {
@@ -378,7 +471,13 @@ class OpenAICompatibleGateway:
         return content, Usage(
             input_tokens=input_tokens,
             output_tokens=output_tokens,
-            cost_usd=price_for(self.registration.price_version, input_tokens, output_tokens),
+            cost_usd=price_for(
+                self.registration.model_id,
+                self.registration.price_version,
+                input_tokens,
+                output_tokens,
+                self.prices,
+            ),
         )
 
 
