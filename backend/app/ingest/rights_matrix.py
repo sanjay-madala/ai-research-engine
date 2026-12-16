@@ -7,6 +7,9 @@ other artefacts keep working.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import uuid
 from datetime import datetime
 
 from pydantic import BaseModel, Field
@@ -14,6 +17,31 @@ from pydantic import BaseModel, Field
 from app.domain.errors import RightsDenied
 from app.domain.types import RightsDecision, RightsUse
 from app.shared.rights import RightsRecord, require_right
+
+RIGHTS_NAMESPACE = uuid.uuid5(uuid.NAMESPACE_URL, "https://secondlook.local/rights")
+
+
+def canonical_rights_json(records: tuple[RightsRecord, ...]) -> str:
+    return json.dumps(
+        [
+            {
+                "use": record.use.value,
+                "decision": record.decision.value,
+                "basis": record.basis,
+                "checked_at": record.checked_at.isoformat(),
+                "responsible_role": record.responsible_role,
+            }
+            for record in records
+        ],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+
+
+def rights_record_id(records: tuple[RightsRecord, ...]) -> uuid.UUID:
+    """Content-addressed identity of a rights record set."""
+    digest = hashlib.sha256(canonical_rights_json(records).encode()).hexdigest()
+    return uuid.uuid5(RIGHTS_NAMESPACE, digest)
 
 
 class RightsDeclarationEntry(BaseModel):

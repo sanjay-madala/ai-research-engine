@@ -14,7 +14,6 @@ checkpoint that later imports resume from.
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import uuid
 from functools import partial
@@ -62,14 +61,15 @@ from app.ingest.retry import (
     TransientSourceError,
     retry_async,
 )
-from app.ingest.rights_matrix import aggregate_status
-from app.shared.idempotency import IdempotencyRecord
+from app.ingest.rights_matrix import aggregate_status, canonical_rights_json, rights_record_id
+from app.shared.idempotency import IdempotencyRecord, canonical_request_digest
 from app.shared.rights import RightsRecord, require_right
 from app.store.base import Store
 
 router = APIRouter(tags=["imports"])
 
 IMPORT_ROLES = frozenset({Role.CURATOR, Role.RESEARCH_ENGINEER})
+JOB_READ_ROLES = frozenset({Role.OPERATOR, Role.RESEARCH_DIRECTOR})
 REQUIRED_IMPORT_USES = (RightsUse.METADATA_INDEXING, RightsUse.LOCAL_STORAGE)
 IMPORT_RATE_VERSION = "import-2026-v1"
 IMPORT_RATES_USD: dict[str, float] = {IMPORT_RATE_VERSION: 2.5}
@@ -92,6 +92,7 @@ class ReconciliationReport(BaseModel):
     versions_skipped: int = 0
     versions_quarantined: int = 0
     metadata_persisted: int = 0
+    submissions_without_year: int = 0
     excluded: dict[str, int] = Field(default_factory=dict)
     dispositions: dict[str, int] = Field(default_factory=dict)
     rights: dict[str, int] = Field(default_factory=dict)
@@ -109,13 +110,18 @@ class ImportJobRegistry:
     """In-process job view for the slice; durable jobs are a later store slice."""
 
     def __init__(self) -> None:
-        self._jobs: dict[tuple[uuid.UUID, uuid.UUID], ImportAccepted] = {}
+        self._jobs: dict[tuple[uuid.UUID, uuid.UUID], tuple[str, ImportAccepted]] = {}
 
-    def put(self, project_id: uuid.UUID, job: ImportAccepted) -> None:
-        self._jobs[(project_id, job.job_id)] = job
+    def put(self, project_id: uuid.UUID, actor: str, job: ImportAccepted) -> None:
+        self._jobs.setdefault((project_id, job.job_id), (actor, job))
 
     def get(self, project_id: uuid.UUID, job_id: uuid.UUID) -> ImportAccepted | None:
-        return self._jobs.get((project_id, job_id))
+        entry = self._jobs.get((project_id, job_id))
+        return entry[1] if entry is not None else None
+
+    def submitter(self, project_id: uuid.UUID, job_id: uuid.UUID) -> str | None:
+        entry = self._jobs.get((project_id, job_id))
+        return entry[0] if entry is not None else None
 
 
 def get_corpus(request: Request) -> FixtureCorpus:
@@ -153,10 +159,7 @@ def _count(counts: dict[str, int], key: str) -> None:
 
 
 def _request_digest(project_id: uuid.UUID, body: ImportRequest) -> str:
-    canonical = json.dumps(
-        {"project_id": str(project_id), **body.model_dump()}, sort_keys=True
-    ).encode()
-    return hashlib.sha256(canonical).hexdigest()
+    return canonical_request_digest({"project_id": str(project_id), **body.model_dump()})
 
 
 def _rights_json(records: tuple[RightsRecord, ...]) -> list[dict[str, str]]:
@@ -204,18 +207,6 @@ async def _existing_works(store: Store, project_id: uuid.UUID) -> dict[str, Work
             return works
 
 
-async def _discovered_ids(adapter: Adapter, sleep: Sleep) -> list[str]:
-    ids: list[str] = []
-    cursor: str | None = None
-    while True:
-        page = await retry_async(partial(adapter.discover, cursor), sleep=sleep)
-        adapter.checkpoint()
-        ids.extend(page.external_ids)
-        if page.next_cursor is None:
-            return ids
-        cursor = page.next_cursor
-
-
 async def _run_import(
     adapter: Adapter,
     store: Store,
@@ -231,16 +222,18 @@ async def _run_import(
     )
     existing_versions = await _existing_version_keys(store, project_id)
     works = await _existing_works(store, project_id)
-    discovered = await _discovered_ids(adapter, sleep)
-    provenance = Provenance(
-        source=f"import:{request.source}",
-        source_version=request.revision,
-        retrieved_at=adapter.retrieved_at,
-        extractor=f"{adapter.source_id}@{adapter.adapter_version}",
-    )
     intake: list[IntakeRecord] = []
 
+    def current_provenance() -> Provenance:
+        return Provenance(
+            source=f"import:{request.source}",
+            source_version=request.revision,
+            retrieved_at=adapter.retrieved_at,
+            extractor=f"{adapter.source_id}@{adapter.adapter_version}",
+        )
+
     async def process(raw: RawRecord) -> None:
+        provenance = current_provenance()
         try:
             normalized = await adapter.normalize(raw)
         except SourceError as exc:
@@ -266,7 +259,7 @@ async def _run_import(
         intake.append(
             IntakeRecord(
                 record_id=f"{normalized.source}:{normalized.external_id}:{normalized.revision}",
-                year=year or 0,
+                year=year,
                 domain=str(normalized.fields.get("domain", "unknown")),
                 decision=normalized.normalized_decision,
                 label_source=normalized.label_source,
@@ -319,6 +312,10 @@ async def _run_import(
             if normalized.verified
             else SourceVersionState.QUARANTINED
         )
+        rights_ref = await store.artifacts.put(
+            canonical_rights_json(rights_records).encode(), "application/json"
+        )
+        rights_id = rights_record_id(rights_records)
         version = Version(
             project_id=project_id,
             actor=actor,
@@ -329,6 +326,7 @@ async def _run_import(
             source_revision=normalized.revision,
             public_time=normalized.public_time,
             digest=raw.payload_digest,
+            rights_id=rights_id,
             state=state,
         )
         raw_ref = await store.artifacts.put(raw.payload, raw.content_type)
@@ -346,7 +344,7 @@ async def _run_import(
             ).encode(),
             "application/json",
         )
-        event = await store.audit.append(
+        await store.audit.append(
             AuditEvent(
                 project_id=project_id,
                 actor=actor,
@@ -359,6 +357,8 @@ async def _run_import(
                     {
                         "raw_digest": raw_ref.digest,
                         "metadata_digest": metadata_ref.digest,
+                        "rights_digest": rights_ref.digest,
+                        "rights_id": str(rights_id),
                         "rights_status": rights_status.value,
                     },
                     sort_keys=True,
@@ -366,13 +366,15 @@ async def _run_import(
                 correlation_id=correlation_id,
             )
         )
-        version = version.model_copy(update={"rights_id": event.id})
         await store.versions.create(version)
         existing_versions.add(identity)
         report.versions_created += 1
         report.metadata_persisted += 1
         if state is SourceVersionState.QUARANTINED:
             report.versions_quarantined += 1
+        if year is None:
+            report.submissions_without_year += 1
+            return
         await store.submissions.create(
             Submission(
                 project_id=project_id,
@@ -380,17 +382,17 @@ async def _run_import(
                 provenance=provenance,
                 version_id=version.id,
                 venue=normalized.venue or request.source,
-                year=year or 0,
+                year=year,
                 forum=normalized.forum,
                 original_decision=normalized.decision or "",
                 normalized_decision=normalized.normalized_decision,
                 label_source=normalized.label_source,
-                decision_note=normalized.venue,
+                decision_note=normalized.decision_note,
                 decision_available=normalized.decision is not None,
             )
         )
 
-    for external_id in discovered:
+    async def ingest_external_id(external_id: str) -> None:
         if isinstance(adapter, VersionLister):
             try:
                 versions = adapter.available_versions(external_id)
@@ -413,7 +415,7 @@ async def _run_import(
                 )
             except SourceError as exc:
                 _count(report.excluded, exc.code)
-                continue
+                return
             await process(raw)
         if isinstance(adapter, ReplyLister):
             try:
@@ -425,6 +427,18 @@ async def _run_import(
             else:
                 for raw in replies:
                     await process(raw)
+
+    cursor: str | None = None
+    while True:
+        page = await retry_async(partial(adapter.discover, cursor), sleep=sleep)
+        for external_id in page.external_ids:
+            await ingest_external_id(external_id)
+        # Commit the cursor only after this page's records are stored: a retry
+        # resumes here and can never skip an unprocessed page.
+        adapter.checkpoint()
+        if page.next_cursor is None:
+            break
+        cursor = page.next_cursor
 
     report.intake = len(intake)
     report.dispositions = build_coverage_report(intake).dispositions
@@ -445,96 +459,89 @@ async def create_import(
     require_role(role, IMPORT_ROLES)
     store = get_store(request)
     corpus = get_corpus(request)
-    digest = _request_digest(project_id, body)
 
-    existing = await store.idempotency.get(project_id, idempotency_key)
-    if existing is not None:
-        if existing.request_digest != digest:
-            raise Conflict(
-                "idempotency_conflict",
-                "Idempotency-Key was already used for a different request",
-                field="Idempotency-Key",
+    async def action() -> dict[str, object]:
+        try:
+            entry = corpus.entry(body.source)
+        except UnknownSourceError as exc:
+            raise InvalidScientificInput(
+                "unknown_source", f"unknown source '{body.source}'", field="source"
+            ) from exc
+        if body.manifest_digest != entry.manifest_digest:
+            raise InvalidScientificInput(
+                "manifest_mismatch",
+                "manifest_digest does not match the pinned corpus manifest",
+                field="manifest_digest",
             )
-        return ImportAccepted.model_validate(existing.response)
+        if body.revision != entry.revision:
+            raise Conflict(
+                "revision_conflict",
+                f"source is pinned at revision {entry.revision}, not {body.revision}",
+                field="revision",
+            )
+        try:
+            corpus.verify(body.source)
+        except ValueError as exc:
+            raise InvalidScientificInput(
+                "manifest_mismatch", str(exc), field="manifest_digest"
+            ) from exc
 
-    try:
-        entry = corpus.entry(body.source)
-    except UnknownSourceError as exc:
-        raise InvalidScientificInput(
-            "unknown_source", f"unknown source '{body.source}'", field="source"
-        ) from exc
-    if body.manifest_digest != entry.manifest_digest:
-        raise InvalidScientificInput(
-            "manifest_mismatch",
-            "manifest_digest does not match the pinned corpus manifest",
-            field="manifest_digest",
+        checkpoints = get_checkpoints(request).setdefault(
+            body.source, InMemoryCheckpointStore()
         )
-    if body.revision != entry.revision:
-        raise Conflict(
-            "revision_conflict",
-            f"source is pinned at revision {entry.revision}, not {body.revision}",
-            field="revision",
+        adapter = corpus.adapter_for(body.source, checkpoints=checkpoints)
+        sleep = get_sleep(request)
+        job_id = uuid.uuid4()
+        rate_usd = IMPORT_RATES_USD[IMPORT_RATE_VERSION]
+        reservation = LedgerEntry(
+            project_id=project_id,
+            actor=actor,
+            provenance=Provenance(source="imports", source_version=body.revision),
+            reservation_id=uuid.uuid4(),
+            currency="USD",
+            resource="import",
+            quantity=1.0,
+            # The memory ledger reads the amount from the rate-version suffix; a
+            # real ledger resolves IMPORT_RATE_VERSION against its rate table.
+            rate_version=f"{IMPORT_RATE_VERSION}={rate_usd}",
+            event_key=f"import:{idempotency_key}",
         )
-    try:
-        corpus.verify(body.source)
-    except ValueError as exc:
-        raise InvalidScientificInput(
-            "manifest_mismatch", str(exc), field="manifest_digest"
-        ) from exc
+        await store.ledger.reserve(reservation)
+        try:
+            reconciliation = await _run_import(
+                adapter,
+                store,
+                project_id,
+                actor,
+                body,
+                correlation_id=job_id,
+                sleep=sleep,
+            )
+        except BaseException as exc:
+            await store.ledger.release(reservation.reservation_id)
+            if isinstance(exc, SourceError):
+                raise _as_domain_error(exc) from exc
+            raise
 
-    checkpoints = get_checkpoints(request).setdefault(
-        body.source, InMemoryCheckpointStore()
-    )
-    adapter = corpus.adapter_for(body.source, checkpoints=checkpoints)
-    sleep = get_sleep(request)
-    job_id = uuid.uuid4()
-    rate_usd = IMPORT_RATES_USD[IMPORT_RATE_VERSION]
-    reservation = LedgerEntry(
-        project_id=project_id,
-        actor=actor,
-        provenance=Provenance(source="imports", source_version=body.revision),
-        reservation_id=uuid.uuid4(),
-        currency="USD",
-        resource="import",
-        quantity=1.0,
-        # The memory ledger reads the amount from the rate-version suffix; a real
-        # ledger resolves IMPORT_RATE_VERSION against its rate table.
-        rate_version=f"{IMPORT_RATE_VERSION}={rate_usd}",
-        event_key=f"import:{idempotency_key}",
-    )
-    await store.ledger.reserve(reservation)
-    try:
-        reconciliation = await _run_import(
-            adapter,
-            store,
-            project_id,
-            actor,
-            body,
-            correlation_id=job_id,
-            sleep=sleep,
+        accepted = ImportAccepted(
+            job_id=job_id,
+            status_url=f"/v1/projects/{project_id}/imports/{job_id}",
+            reserved_usd=rate_usd,
+            reconciliation=reconciliation,
         )
-    except BaseException as exc:
-        await store.ledger.release(reservation.reservation_id)
-        if isinstance(exc, SourceError):
-            raise _as_domain_error(exc) from exc
-        raise
+        get_import_jobs(request).put(project_id, actor, accepted)
+        return accepted.model_dump(mode="json")
 
-    accepted = ImportAccepted(
-        job_id=job_id,
-        status_url=f"/v1/projects/{project_id}/imports/{job_id}",
-        reserved_usd=rate_usd,
-        reconciliation=reconciliation,
-    )
-    await store.idempotency.put(
+    stored = await store.idempotency.run_once(
         IdempotencyRecord(
             project_id=project_id,
             key=idempotency_key,
-            request_digest=digest,
-            response=accepted.model_dump(mode="json"),
-        )
+            request_digest=_request_digest(project_id, body),
+            response={},
+        ),
+        action,
     )
-    get_import_jobs(request).put(project_id, accepted)
-    return accepted
+    return ImportAccepted.model_validate(stored)
 
 
 @router.get("/projects/{project_id}/imports/{job_id}", response_model=None)
@@ -545,11 +552,16 @@ async def get_import(
     actor: Annotated[str, Depends(get_actor)],
     role: Annotated[Role, Depends(get_role)],
 ) -> ImportAccepted | JSONResponse:
-    del actor, role
-    job = get_import_jobs(request).get(project_id, job_id)
+    registry = get_import_jobs(request)
+    job = registry.get(project_id, job_id)
     if job is None:
         envelope = ErrorEnvelope(code="not_found", message=f"import job {job_id} not found")
         return JSONResponse(status_code=404, content=envelope.model_dump())
+    if actor != registry.submitter(project_id, job_id) and role not in JOB_READ_ROLES:
+        raise Forbidden(
+            "role_denied",
+            "only the submitting actor or an operator/director may read this job",
+        )
     return job
 
 
@@ -557,6 +569,7 @@ __all__ = [
     "IMPORT_RATES_USD",
     "IMPORT_RATE_VERSION",
     "IMPORT_ROLES",
+    "JOB_READ_ROLES",
     "REQUIRED_IMPORT_USES",
     "ImportAccepted",
     "ImportJobRegistry",

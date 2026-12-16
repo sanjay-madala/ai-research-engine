@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import json
 import uuid
 from collections.abc import AsyncIterator
@@ -19,6 +20,7 @@ from app.domain.types import (
 )
 from app.ingest.adapter import (
     Checkpoint,
+    CheckpointStore,
     DiscoveryPage,
     InMemoryCheckpointStore,
     NormalizedRecord,
@@ -31,6 +33,7 @@ from app.ingest.retry import (
     TransientSourceError,
     VersionUnavailableError,
 )
+from app.ingest.rights_matrix import rights_record_id
 from app.main import create_app
 from app.shared.rights import RightsRecord
 from app.store.base import ArtifactRef
@@ -92,13 +95,21 @@ class ScriptedAdapter:
         ids: tuple[str, ...] = ("paper-1",),
         rights_records: tuple[RightsRecord, ...] | None = None,
         discover_error: Exception | None = None,
+        year: int | None = 2020,
+        yield_points: int = 0,
     ) -> None:
         self.failures = failures or []
         self.ids = ids
         self.rights_records = rights_records
         self.discover_error = discover_error
+        self.year = year
+        self.yield_points = yield_points
         self.fetch_calls = 0
         self._retrieved_at = NOW
+
+    async def _yield_control(self) -> None:
+        for _ in range(self.yield_points):
+            await asyncio.sleep(0)
 
     @property
     def retrieved_at(self) -> datetime:
@@ -110,6 +121,7 @@ class ScriptedAdapter:
         return _allowed_rights()
 
     async def discover(self, cursor: str | None = None) -> DiscoveryPage:
+        await self._yield_control()
         if self.discover_error is not None:
             raise self.discover_error
         return DiscoveryPage(
@@ -122,6 +134,7 @@ class ScriptedAdapter:
         )
 
     async def fetch_metadata(self, external_id: str) -> RawRecord:
+        await self._yield_control()
         failure = self.failures[self.fetch_calls] if self.fetch_calls < len(self.failures) else None
         self.fetch_calls += 1
         if failure is not None:
@@ -137,7 +150,7 @@ class ScriptedAdapter:
             external_id=raw.external_id,
             revision=raw.revision,
             title="Scripted paper",
-            year=2020,
+            year=self.year,
             decision="Reject",
             normalized_decision=DecisionCategory.PEER_REVIEWED_REJECTION,
         )
@@ -153,6 +166,91 @@ class ScriptedAdapter:
             rights_status=RightsDecision.ALLOWED,
             adapter_version=self.adapter_version,
         )
+
+
+class PagedScriptedAdapter:
+    """Paginated adapter that resumes from the shared checkpoint and can fail a page."""
+
+    source_id = "IN-01"
+    source_name = "hf_seed"
+    adapter_version = "test-1.0"
+
+    def __init__(
+        self,
+        failures_remaining: dict[str, int],
+        ids: tuple[str, ...],
+        *,
+        checkpoints: CheckpointStore | None = None,
+        page_size: int = 1,
+    ) -> None:
+        self.failures_remaining = failures_remaining
+        self.ids = ids
+        self.page_size = page_size
+        self._checkpoints: CheckpointStore = checkpoints or InMemoryCheckpointStore()
+        self._cursor: str | None = None
+        self._retrieved_at = NOW
+
+    @property
+    def retrieved_at(self) -> datetime:
+        return self._retrieved_at
+
+    def rights_for(self, artefact_id: str) -> tuple[RightsRecord, ...]:
+        return _allowed_rights()
+
+    def resume_cursor(self) -> str | None:
+        committed = self._checkpoints.get(self.source_name)
+        return committed.cursor if committed is not None else None
+
+    async def discover(self, cursor: str | None = None) -> DiscoveryPage:
+        effective = cursor if cursor is not None else self.resume_cursor()
+        start = int(effective) if effective else 0
+        remaining = self.failures_remaining.get(str(start), 0)
+        if remaining > 0:
+            self.failures_remaining[str(start)] = remaining - 1
+            raise TransientSourceError("upstream timeout")
+        page = self.ids[start : start + self.page_size]
+        next_cursor = (
+            str(start + self.page_size) if start + self.page_size < len(self.ids) else None
+        )
+        return DiscoveryPage(
+            cursor=effective,
+            next_cursor=next_cursor,
+            external_ids=page,
+            upstream_revision="fixture-rev",
+            retrieved_at=self._retrieved_at,
+            payload_digest="0" * 64,
+        )
+
+    async def fetch_metadata(self, external_id: str) -> RawRecord:
+        return RawRecord(external_id=external_id, revision="v1", payload=b'{"title": "Paged"}')
+
+    async def fetch_version(self, external_id: str, revision: str) -> RawRecord:
+        return await self.fetch_metadata(external_id)
+
+    async def normalize(self, raw: RawRecord) -> NormalizedRecord:
+        return NormalizedRecord(
+            source=self.source_name,
+            external_id=raw.external_id,
+            revision=raw.revision,
+            title="Paged paper",
+            year=2021,
+            decision="Reject",
+            normalized_decision=DecisionCategory.PEER_REVIEWED_REJECTION,
+        )
+
+    def checkpoint(self) -> Checkpoint:
+        committed = Checkpoint(
+            adapter=self.source_name,
+            source_id=self.source_id,
+            cursor=self._cursor,
+            upstream_revision="fixture-rev",
+            retrieved_at=self._retrieved_at,
+            payload_digest="0" * 64,
+            rights_status=RightsDecision.ALLOWED,
+            adapter_version=self.adapter_version,
+        )
+        self._checkpoints.put(committed)
+        return committed
 
 
 class SleepRecorder:
@@ -485,8 +583,9 @@ async def test_normalized_metadata_and_rights_are_persisted(
     assert len(events) == 1
     event = events[0]
     assert event.operation == "corpus.imported"
-    assert version.rights_id == event.id
+    assert version.rights_id != event.id
     reason = json.loads(event.reason)
+    assert reason["rights_id"] == str(version.rights_id)
     assert reason["raw_digest"] == version.digest
     assert reason["rights_status"] == "allowed"
 
@@ -501,6 +600,27 @@ async def test_normalized_metadata_and_rights_are_persisted(
     assert decisions["metadata_indexing"] == "allowed"
     assert decisions["local_storage"] == "allowed"
     assert decisions["external_model_transfer"] == "denied"
+
+    rights_record = json.loads(
+        await memory_store.artifacts.get(
+            ArtifactRef(digest=reason["rights_digest"], size=0, content_type="application/json")
+        )
+    )
+    assert {record["use"] for record in rights_record} == {use.value for use in RightsUse}
+    assert rights_record_id(_rights_from_json(rights_record)) == version.rights_id
+
+
+def _rights_from_json(payload: list[dict[str, str]]) -> tuple[RightsRecord, ...]:
+    return tuple(
+        RightsRecord(
+            use=RightsUse(record["use"]),
+            decision=RightsDecision(record["decision"]),
+            basis=record["basis"],
+            checked_at=datetime.fromisoformat(record["checked_at"]),
+            responsible_role=record["responsible_role"],
+        )
+        for record in payload
+    )
 
 
 async def test_unverified_manual_records_are_quarantined_and_isolated(
@@ -668,3 +788,135 @@ async def test_openalex_query_is_recorded_in_the_import_path(
         )
     )
     assert stored["normalized"]["fields"]["query"] == "sparse routing"
+
+
+async def test_concurrent_same_key_import_reserves_once_and_creates_one_work(
+    import_client: AsyncClient,
+    import_app: FastAPI,
+    memory_store: InMemoryStore,
+    project_id: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _script_adapter(monkeypatch, import_app, ScriptedAdapter(yield_points=3))
+
+    first, second = await asyncio.gather(
+        import_client.post(
+            f"/v1/projects/{project_id}/imports", json=_body(), headers=_headers()
+        ),
+        import_client.post(
+            f"/v1/projects/{project_id}/imports", json=_body(), headers=_headers()
+        ),
+    )
+
+    assert first.status_code == second.status_code == 202, (first.text, second.text)
+    assert first.json()["job_id"] == second.json()["job_id"]
+    assert second.json()["reconciliation"]["versions_created"] == 1
+    assert await memory_store.ledger.available(project_id) == 10_000.0 - 2.5
+    works, _ = await memory_store.works.list(project_id)
+    assert len(works) == 1
+    versions, _ = await memory_store.versions.list(project_id)
+    assert len(versions) == 1
+
+
+async def test_mid_discovery_failure_resumes_without_losing_pages(
+    import_client: AsyncClient,
+    import_app: FastAPI,
+    memory_store: InMemoryStore,
+    project_id: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder = SleepRecorder()
+    import_app.state.sleep = recorder.sleep
+    failures_remaining = {"1": 4}
+    monkeypatch.setattr(
+        import_app.state.corpus,
+        "adapter_for",
+        lambda source, **kwargs: PagedScriptedAdapter(
+            failures_remaining, ("p1", "p2", "p3"), **kwargs
+        ),
+    )
+
+    first = await import_client.post(
+        f"/v1/projects/{project_id}/imports", json=_body(), headers=_headers()
+    )
+
+    assert first.status_code == 429
+    versions, _ = await memory_store.versions.list(project_id)
+    assert [version.external_id for version in versions] == ["p1"]
+    assert await memory_store.ledger.available(project_id) == 10_000.0
+
+    second = await import_client.post(
+        f"/v1/projects/{project_id}/imports", json=_body(), headers=_headers()
+    )
+
+    assert second.status_code == 202, second.text
+    versions, _ = await memory_store.versions.list(project_id)
+    external_ids = [version.external_id for version in versions]
+    assert sorted(external_ids) == ["p1", "p2", "p3"]
+    assert len(external_ids) == len(set(external_ids))
+
+
+async def test_job_status_is_limited_to_submitter_or_privileged_role(
+    import_client: AsyncClient, project_id: uuid.UUID
+) -> None:
+    created = await import_client.post(
+        f"/v1/projects/{project_id}/imports", json=_body(), headers=_headers("job-key")
+    )
+    status_url = created.json()["status_url"]
+
+    own = await import_client.get(status_url, headers=_headers(role="curator"))
+    assert own.status_code == 200
+
+    stranger = await import_client.get(
+        status_url, headers={"X-Actor": "someone-else", "X-Role": "curator"}
+    )
+    assert stranger.status_code == 403
+    assert stranger.json()["code"] == "role_denied"
+
+    operator = await import_client.get(
+        status_url, headers={"X-Actor": "ops-1", "X-Role": "operator"}
+    )
+    assert operator.status_code == 200
+
+    director = await import_client.get(
+        status_url, headers={"X-Actor": "dir-1", "X-Role": "research_director"}
+    )
+    assert director.status_code == 200
+
+
+async def test_unknown_year_stores_no_zero_year_submission(
+    import_client: AsyncClient,
+    import_app: FastAPI,
+    memory_store: InMemoryStore,
+    project_id: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _script_adapter(monkeypatch, import_app, ScriptedAdapter(year=None))
+
+    response = await import_client.post(
+        f"/v1/projects/{project_id}/imports", json=_body(), headers=_headers()
+    )
+
+    assert response.status_code == 202
+    reconciliation = response.json()["reconciliation"]
+    assert reconciliation["submissions_without_year"] == 1
+    assert reconciliation["intake"] == 1
+    submissions, _ = await memory_store.submissions.list(project_id)
+    assert submissions == []
+
+
+async def test_imported_submissions_never_use_a_placeholder_year(
+    import_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    for source in ("hf_seed", "openreview", "arxiv", "openalex", "code_data", "manual"):
+        response = await import_client.post(
+            f"/v1/projects/{project_id}/imports",
+            json=_source_body(source),
+            headers=_headers(f"year-key-{source}"),
+        )
+        assert response.status_code == 202, (source, response.text)
+
+    submissions, _ = await memory_store.submissions.list(project_id)
+
+    assert submissions
+    assert all(submission.year > 0 for submission in submissions)
