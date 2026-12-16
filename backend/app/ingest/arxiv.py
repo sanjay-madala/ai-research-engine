@@ -158,13 +158,15 @@ class ArxivAdapter(BaseAdapter):
 
     async def normalize(self, raw: RawRecord) -> NormalizedRecord:
         data = json.loads(raw.payload)
+        published = datetime.fromisoformat(data["published"])
         return NormalizedRecord(
             source=self.source_name,
             external_id=data["base_id"],
             revision=data["version"],
             title=data["title"],
             authors=tuple(data["authors"]),
-            public_time=datetime.fromisoformat(data["published"]),
+            public_time=published,
+            year=published.year,
             url=data["abs_url"],
             fields={
                 "base_id": data["base_id"],

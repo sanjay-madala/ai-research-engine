@@ -6,8 +6,9 @@ from pathlib import Path
 
 import pytest
 
-from app.domain.types import DecisionCategory
+from app.domain.types import DecisionCategory, DecisionLabelSource
 from app.ingest.adapter import ReplyLister
+from app.ingest.coverage import IntakeRecord, primary_rejection_cohort
 from app.ingest.openreview import OpenReviewAdapter
 from app.ingest.retry import VersionUnavailableError
 
@@ -105,6 +106,50 @@ async def test_venue_year_is_derived_from_venue_id() -> None:
 
     assert v1.year == 2018
     assert v2.year == 2024
+
+
+async def test_official_decision_notes_are_venue_verified() -> None:
+    adapter = _adapter()
+
+    meta = await adapter.normalize(await adapter.fetch_metadata("M1"))
+    decision = await adapter.normalize(await adapter.fetch_metadata("D2"))
+    review = await adapter.normalize(await adapter.fetch_metadata("R1"))
+
+    assert meta.label_source is DecisionLabelSource.VENUE_VERIFIED
+    assert decision.label_source is DecisionLabelSource.VENUE_VERIFIED
+    assert review.label_source is DecisionLabelSource.DATASET_REPORTED
+
+
+async def test_primary_rejection_cohort_is_reachable_from_venue_notes() -> None:
+    adapter = _adapter()
+    records = [
+        await adapter.normalize(await adapter.fetch_metadata(note_id))
+        for note_id in ("M1", "D2", "R1")
+    ]
+    intake = [
+        IntakeRecord(
+            record_id=record.external_id,
+            year=record.year,
+            domain="ml",
+            decision=record.normalized_decision,
+            label_source=record.label_source,
+            venue_verified=record.label_source is DecisionLabelSource.VENUE_VERIFIED,
+        )
+        for record in records
+    ]
+
+    cohort = primary_rejection_cohort(intake)
+
+    assert {record.record_id for record in cohort} == {"M1", "D2"}
+
+
+async def test_meta_review_text_becomes_the_decision_note() -> None:
+    adapter = _adapter()
+
+    meta = await adapter.normalize(await adapter.fetch_metadata("M1"))
+
+    assert meta.decision_note is not None
+    assert "central comparison" in meta.decision_note
 
 
 async def test_discover_lists_forums_and_checkpoint_records_times() -> None:

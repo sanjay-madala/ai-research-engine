@@ -154,6 +154,7 @@ class ManualImportAdapter(BaseAdapter):
             external_id=record.identifier,
             revision=raw.revision,
             public_time=datetime.combine(record.availability_date, time.min, tzinfo=UTC),
+            year=record.availability_date.year,
             url=record.url,
             verified=record.verified,
             fields={

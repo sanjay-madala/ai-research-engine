@@ -54,6 +54,7 @@ async def test_manual_records_are_marked_unverified() -> None:
     assert normalized.fields["source"] == "curator upload"
     assert normalized.fields["availability_date"] == "2026-01-05"
     assert normalized.fields["permitted_uses"] == ["metadata_indexing", "local_storage"]
+    assert normalized.year == 2026
 
 
 async def test_unverified_records_are_isolated_from_benchmark_snapshots() -> None:

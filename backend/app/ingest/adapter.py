@@ -60,6 +60,7 @@ class NormalizedRecord(BaseModel):
     parent_id: str | None = None
     invitation: str | None = None
     decision: str | None = None
+    decision_note: str | None = None
     normalized_decision: DecisionCategory = DecisionCategory.UNKNOWN
     label_source: DecisionLabelSource = DecisionLabelSource.DATASET_REPORTED
     venue: str | None = None

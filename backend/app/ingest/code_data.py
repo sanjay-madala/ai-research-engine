@@ -148,6 +148,7 @@ class CodeDataAdapter(BaseAdapter):
             revision=raw.revision,
             title=record.claimed_association,
             url=record.upstream_url,
+            year=record.release_date.year if record.release_date else None,
             verified=verdict.verified,
             fields={
                 "claimed_association": record.claimed_association,

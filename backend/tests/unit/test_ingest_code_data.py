@@ -69,6 +69,7 @@ async def test_normalize_records_every_required_field() -> None:
     assert normalized.fields["model_versions"] == {"router": "v2.1"}
     assert normalized.fields["dataset_versions"] == {"longdocs": "2019-01"}
     assert normalized.fields["claimed_association"] == "10.1234/abc"
+    assert normalized.year == 2019
 
 
 async def test_code_availability_requires_a_verified_association() -> None:

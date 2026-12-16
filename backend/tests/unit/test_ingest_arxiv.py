@@ -77,6 +77,7 @@ async def test_normalize_keeps_base_id_and_suffix() -> None:
     assert record.fields["version_suffix"] == "v2"
     assert record.authors == ("A. Chen", "B. Ortiz", "C. Ito")
     assert record.public_time is not None
+    assert record.year == 2024
 
 
 async def test_fetch_metadata_is_explicit_about_which_version() -> None:

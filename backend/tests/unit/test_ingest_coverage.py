@@ -113,6 +113,14 @@ def test_every_exclusion_has_a_reason() -> None:
         build_coverage_report([_record(exclusion_reason="")])
 
 
+def test_unknown_year_stays_unknown() -> None:
+    report = build_coverage_report(
+        [_record(record_id="a", year=None), _record(record_id="b", year=2019)]
+    )
+
+    assert report.by_year == {2019: 1, None: 1}
+
+
 def test_empty_intake_is_valid() -> None:
     report = build_coverage_report([])
 

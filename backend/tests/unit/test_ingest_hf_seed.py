@@ -111,6 +111,7 @@ async def test_normalize_produces_one_shape() -> None:
     assert record.year == 2020
     assert record.decision == "Accept (Poster)"
     assert record.normalized_decision is DecisionCategory.ACCEPTANCE
+    assert record.label_source.value == "dataset_reported"
     assert record.forum == "paper-1003"
 
 

@@ -47,7 +47,7 @@ def normalize_decision(
 @dataclass(frozen=True)
 class IntakeRecord:
     record_id: str
-    year: int
+    year: int | None
     domain: str
     decision: DecisionCategory
     label_source: DecisionLabelSource
@@ -61,7 +61,7 @@ class CoverageReport:
     intake: int
     dispositions: dict[str, int] = field(default_factory=dict)
     exclusions: dict[str, int] = field(default_factory=dict)
-    by_year: dict[int, int] = field(default_factory=dict)
+    by_year: dict[int | None, int] = field(default_factory=dict)
     by_domain: dict[str, int] = field(default_factory=dict)
     by_code_availability: dict[bool, int] = field(default_factory=dict)
 
@@ -104,7 +104,7 @@ def primary_rejection_cohort(records: list[IntakeRecord]) -> list[IntakeRecord]:
 def build_coverage_report(records: list[IntakeRecord]) -> CoverageReport:
     dispositions: dict[str, int] = {}
     exclusions: dict[str, int] = {}
-    by_year: dict[int, int] = {}
+    by_year: dict[int | None, int] = {}
     by_domain: dict[str, int] = {}
     by_code: dict[bool, int] = {}
 
@@ -125,7 +125,7 @@ def build_coverage_report(records: list[IntakeRecord]) -> CoverageReport:
         intake=len(records),
         dispositions=dispositions,
         exclusions=exclusions,
-        by_year=dict(sorted(by_year.items())),
+        by_year=dict(sorted(by_year.items(), key=lambda item: (item[0] is None, item[0] or 0))),
         by_domain=dict(sorted(by_domain.items())),
         by_code_availability=dict(sorted(by_code.items())),
     )

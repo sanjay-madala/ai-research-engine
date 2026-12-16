@@ -29,6 +29,7 @@ from app.ingest.rights_matrix import RightsMatrix
 
 PAGE_SIZE = 10
 VENUE_YEAR = re.compile(r"(?:^|/)((?:19|20)\d{2})(?:/|$)")
+OFFICIAL_DECISION_INVITATION = re.compile(r"/(?:Decision|Meta_Review)$", re.IGNORECASE)
 
 
 def venue_year(venue_id: str | None) -> int | None:
@@ -120,6 +121,11 @@ class OpenReviewAdapter(BaseAdapter):
             return str(invitations[0])
         return None
 
+    @staticmethod
+    def is_official_decision(invitation: str | None) -> bool:
+        """A decision note comes from the venue itself, not from the dataset label."""
+        return invitation is not None and OFFICIAL_DECISION_INVITATION.search(invitation) is not None
+
     def _raw(self, note: Mapping[str, Any]) -> RawRecord:
         clean = {key: value for key, value in note.items() if not key.startswith("_")}
         payload = json.dumps(clean, sort_keys=True).encode()
@@ -203,10 +209,14 @@ class OpenReviewAdapter(BaseAdapter):
         content = self._unwrap(note.get("content") or {})
         decision = content.get("decision")
         venue_string = content.get("venue")
+        official = decision is not None and self.is_official_decision(self._invitation(note))
         normalized_decision, label_source = normalize_decision(
             str(decision) if decision is not None else None,
             has_reviews=generation in (1, 2),
-            venue_verified=False,
+            venue_verified=official,
+        )
+        decision_note = (
+            content.get("metareview") or content.get("comment") or content.get("decision_note")
         )
         authors = content.get("authors") or ()
         return NormalizedRecord(
@@ -223,6 +233,7 @@ class OpenReviewAdapter(BaseAdapter):
             parent_id=self._parent(note),
             invitation=self._invitation(note),
             decision=str(decision) if decision is not None else None,
+            decision_note=str(decision_note) if decision_note is not None else None,
             normalized_decision=normalized_decision,
             label_source=label_source,
             venue=str(venue_string) if venue_string is not None else None,
