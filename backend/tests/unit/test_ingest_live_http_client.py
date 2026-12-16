@@ -307,3 +307,9 @@ def test_non_numeric_retry_after_falls_back_to_backoff() -> None:
     fetcher.get(ARXIV_URL)
 
     assert sleeps == [1.0]
+
+
+def test_settings_repr_does_not_leak_the_openreview_token() -> None:
+    settings = LiveSourceSettings(openreview_token="secret-token")
+
+    assert "secret-token" not in repr(settings)

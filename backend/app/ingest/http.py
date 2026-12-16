@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import os
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 
@@ -57,7 +57,7 @@ class HttpFetcher(Protocol):
 @dataclass(frozen=True)
 class LiveSourceSettings:
     user_agent: str = "secondlook-research/0.1 (internal pilot)"
-    openreview_token: str | None = None
+    openreview_token: str | None = field(default=None, repr=False)
     openreview_base_url: str = "https://api2.openreview.net"
     arxiv_base_url: str = "https://export.arxiv.org/api/query"
     openalex_base_url: str = "https://api.openalex.org"
