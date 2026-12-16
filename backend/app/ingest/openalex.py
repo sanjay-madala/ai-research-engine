@@ -27,7 +27,7 @@ from app.ingest.adapter import (
     RawRecord,
     payload_files,
 )
-from app.ingest.http import HttpFetcher, LiveSourceSettings
+from app.ingest.http import FetchError, HttpFetcher, LiveSourceSettings
 from app.ingest.http_client import LiveRightsRecorder, resolve_settings
 from app.ingest.retry import SourceError, VersionUnavailableError
 from app.ingest.rights_matrix import RightsMatrix
@@ -178,9 +178,14 @@ class OpenAlexAdapter(LiveRightsRecorder, BaseAdapter):
         merged = dict(params or {})
         if self._mailto:
             merged["mailto"] = self._mailto
-        response = fetcher.get(
-            f"{self._settings.openalex_base_url}{path}", params=merged or None
-        )
+        try:
+            response = fetcher.get(
+                f"{self._settings.openalex_base_url}{path}", params=merged or None
+            )
+        except FetchError as exc:
+            if exc.status == 404:
+                raise WorkNotFoundError(f"{path} was not found by OpenAlex") from exc
+            raise
         data: dict[str, Any] = json.loads(response.body)
         return data, response.body
 
@@ -204,7 +209,10 @@ class OpenAlexAdapter(LiveRightsRecorder, BaseAdapter):
     def _search_works(self, query: str) -> list[OpenAlexWork]:
         data, body = self._get_json("/works", {"search": query, "per-page": str(PAGE_SIZE)})
         works = [work_from_api(item) for item in data.get("results") or ()]
-        self._record_live(works[0].id if works else query, f"search:{query}", body)
+        self._last_query = f"search:{query}"
+        self._record_fetch(body, hashlib.sha256(body).hexdigest())
+        for work in works:
+            self.record_live_rights(work.id, checked_at=self._rights_checked_at)
         return works
 
     def _work(self, work_id: str) -> OpenAlexWork:
@@ -328,6 +336,11 @@ class OpenAlexAdapter(LiveRightsRecorder, BaseAdapter):
         next_cursor = meta.get("next_cursor")
         self._last_query = effective_query
         self._record_fetch(body, hashlib.sha256(body).hexdigest(), next_cursor)
+        for work in results:
+            if work.get("id"):
+                self.record_live_rights(
+                    str(work["id"]), checked_at=self._rights_checked_at
+                )
         return DiscoveryPage(
             cursor=effective_cursor,
             next_cursor=str(next_cursor) if next_cursor else None,

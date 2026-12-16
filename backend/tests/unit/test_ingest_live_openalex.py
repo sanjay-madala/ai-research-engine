@@ -4,12 +4,13 @@ from datetime import UTC, datetime
 from typing import Any
 
 import httpx
+import pytest
 import respx
 
 from app.domain.types import RightsDecision, RightsUse
 from app.ingest.http import LiveSourceSettings
 from app.ingest.http_client import HttpxFetcher
-from app.ingest.openalex import OpenAlexAdapter
+from app.ingest.openalex import OpenAlexAdapter, WorkNotFoundError
 from app.ingest.rights_matrix import RightsMatrix
 
 API = "https://api.openalex.org"
@@ -161,3 +162,51 @@ def test_live_lookup_records_per_artefact_rights() -> None:
     assert decisions[RightsUse.REDISTRIBUTION] is RightsDecision.UNKNOWN
     assert "OpenAlex API terms of service" in records[0].basis
     assert "2026-12-16" in records[0].basis
+
+
+@respx.mock
+def test_live_404_is_reported_as_work_not_found() -> None:
+    respx.get(f"{API}/works/doi:{DOI}").mock(
+        return_value=httpx.Response(404, json={"error": "Work not found"})
+    )
+
+    with pytest.raises(WorkNotFoundError):
+        _adapter().lookup(doi=DOI)
+
+
+@respx.mock
+async def test_live_discovery_records_rights_for_each_result() -> None:
+    other = {**WORK, "id": "https://openalex.org/W124"}
+    respx.get(f"{API}/works").mock(
+        return_value=httpx.Response(200, json={"meta": {}, "results": [WORK, other]})
+    )
+    matrix = RightsMatrix()
+    adapter = _adapter(rights=matrix, rights_checked_at=CHECKED, query="sparse routing")
+
+    await adapter.discover()
+
+    assert (
+        matrix.decision("https://openalex.org/W123", RightsUse.METADATA_INDEXING)
+        is RightsDecision.ALLOWED
+    )
+    assert (
+        matrix.decision("https://openalex.org/W124", RightsUse.REDISTRIBUTION)
+        is RightsDecision.UNKNOWN
+    )
+
+
+@respx.mock
+def test_live_title_search_records_rights_for_every_result() -> None:
+    other = {**WORK, "id": "https://openalex.org/W124"}
+    respx.get(f"{API}/works").mock(
+        return_value=httpx.Response(200, json={"results": [WORK, other]})
+    )
+    matrix = RightsMatrix()
+    adapter = _adapter(rights=matrix, rights_checked_at=CHECKED)
+
+    adapter.lookup(title="Sparse routing for long documents")
+
+    assert (
+        matrix.decision("https://openalex.org/W124", RightsUse.METADATA_INDEXING)
+        is RightsDecision.ALLOWED
+    )
