@@ -22,7 +22,7 @@ import uuid
 from pathlib import Path
 
 from app.analysis.base import AnalysisReport
-from app.analysis.dossier import export_report
+from app.analysis.dossier import enrich_dossiers, export_report
 from app.analysis.report import build_report
 from app.runtime import build_store_from_env
 
@@ -89,7 +89,8 @@ async def main() -> None:
             exclusions=load_exclusions(args.exclusions),
             titles=load_titles(args.seed_dir),
         )
-        written = export_report(report, args.out)
+        details = await enrich_dossiers(store, args.project_id, getattr(report, "dossiers", ()))
+        written = export_report(report, args.out, dossiers=details)
     finally:
         await store.dispose()
 
