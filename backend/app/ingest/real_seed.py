@@ -1,4 +1,4 @@
-"""Real Hugging Face seed importer (spec sections 4.1 IN-01, 4.2 and 5.2; ruling R20).
+"""Real Hugging Face seed importer (spec sections 4.1 IN-01, 4.2, 5.1 and 5.2; rulings R20-R22).
 
 Reads the public seed files ``manifest.jsonl`` and ``dataset.jsonl`` from
 Vidushee/iclr-rejected-papers-with-code-1k, cross-checks the two files, and maps
@@ -13,18 +13,55 @@ each verified row into the frozen record contracts:
   per non-empty review field whose locator, offsets and text digest resolve
   against that retained text;
 - one ``Criticism`` per review (speaker type ``reviewer``) and one for a
-  non-empty meta-review (speaker type ``meta_review``). The importer never
-  marks anything resolved: a review that raises concerns is ``UNRESOLVED``.
+  non-empty meta-review (speaker type ``meta_review``). Every criticism links
+  the spans of the review text it was derived from. The importer never marks
+  anything resolved: a review that raises concerns is ``UNRESOLVED``.
 - the abstract retained as its own artefact; claim extraction runs over it with
   the deterministic rules extractor (no network model is involved).
 
-Numeric mapping for reviewer criticisms (documented, missing value -> 0):
+Taxonomy mapping (spec 5.2; ruling R22). The classified text is the
+concatenation of ``weaknesses``, ``questions`` and ``summary`` in that order
+(the review body ``review_text`` when all three are empty), matched
+case-insensitively with word-boundary patterns. ``BASE`` is the default when
+non-empty text matches nothing; ``OTHER`` is returned for empty or
+low-information text. Several codes may apply to one review.
 
-- severity from the rating: ``<=2 -> 4``, ``<=4 -> 3``, ``<=6 -> 2``,
-  ``<=8 -> 1``, ``>=9 -> 0``;
-- confidence from the confidence score: ``1..5 -> 0..4`` (``score - 1``);
-- agreement from the spread of the paper's ratings: ``4 - spread // 2``,
-  clamped to ``0..4``; a single rating is 4, a missing rating is 0.
+| Code | Phrases / patterns |
+|---|---|
+| BASE | baseline, comparator, compare/comparison, matched resources/compute/tuning, tuning, state-of-the-art, SOTA |
+| ABL | ablation, which part/component/module, attribution, sensitivity analysis/test |
+| STAT | variance, statistical/significance, confidence interval, error bar, confounding, leakage, random/multiple/different seeds, sample size, p-value, standard deviation, repeated runs/trials |
+| SCALE | scale/scaling/scalability, larger/smaller model, model size, number of parameters |
+| GEN | generalization, external validity, only one/single dataset/domain/task, other/different domains, cross-domain, transfer(ability), robustness |
+| THEORY | proof, theorem, lemma, proposition, derivation, theoretical analysis/guarantee/result, formal proof/analysis, assumption, upper/lower/error/worst-case bound, convergence proof/rate, counterexample, mathematically, correctness |
+| COST | latency, runtime, wall-clock, throughput, computational/compute/memory/storage/communication/training/inference/query/time/energy/GPU/CPU cost, cost-effective, expensive, GPU-hours, FLOPs, memory usage/footprint, energy consumption, computational/memory/training/inference/query/energy/cost efficiency, efficiency gain, too slow |
+| NOV | novelty, prior work, incremental, not new, similar to/ideas/approach, limited novelty/contribution, marginal/minor contribution/improvement, difference from prior work |
+| COMM | unclear, clarity, presentation, confusing, typo, ambiguous, poorly written, definition, notation, grammar, formatting, readability, organization |
+| DATA | dataset, benchmark, label noise, data quality, contamination, annotation, class imbalance |
+| INTEGRITY | integrity, fabrication, plagiarism, cannot reproduce, suspicious, ethics/ethical, misconduct, reproducibility |
+| OTHER | no pattern: empty or low-information text (pointers, placeholders) |
+
+A presentation or typo complaint yields ``THEORY`` only when it also names a
+genuine theory problem (wrong/incorrect/missing proof, invalid assumption);
+resource remarks yield ``COST`` only through cost/latency/resource patterns
+("at the cost of accuracy" and "cost function" do not match).
+
+Numeric mapping (documented, missing value -> 0):
+
+- rating -> severity: ``<=2 -> 4``, ``<=4 -> 3``, ``<=6 -> 2``, ``<=8 -> 1``,
+  ``>=9 -> 0``;
+- confidence -> agreement and confidence: ``1..5 -> 0..4`` (``score - 1``).
+  The seed records no separate agreement field, so the reviewer's stated
+  certainty stands for both the strength of their assent and the certainty of
+  the assessment.
+
+Low-information flag: a review whose objection text (weaknesses + questions,
+falling back to the review body) is empty or only pointers/placeholders ("see
+weaknesses", "please refer to the weaknesses", "None", "See above.") still
+becomes one Criticism, flagged with taxonomy ``OTHER`` and severity, agreement
+and confidence all 0, so it never inflates the ranking weight. Its evidence span
+covers whatever retained text exists, or a retained "(no review text)" marker
+for a completely empty review.
 
 Meta-reviews have no numeric fields, so they reuse the extract slice's text
 heuristics (severity/confidence) and are counted as one agreeing speaker.
@@ -68,7 +105,6 @@ from app.domain.types import (
 from app.extract.claims import extract_claims, persist_claims
 from app.extract.criticisms import assess_confidence, assess_severity, link_claims
 from app.extract.parser import FixtureTextParser, text_digest
-from app.extract.taxonomy import rule_codes
 from app.shared.idempotency import IdempotencyRecord, canonical_request_digest
 from app.store.base import Store
 
@@ -110,6 +146,169 @@ _OPTIONAL_TOP_LEVEL_TEXT: tuple[str, ...] = (
 )
 _REVIEW_STRING_FIELDS: tuple[str, ...] = tuple(
     name for name in SeedReview.model_fields if name != "tcdate"
+)
+
+NO_REVIEW_TEXT = "(no review text)"
+
+TAXONOMY_PATTERNS: Mapping[ObjectionCode, tuple[str, ...]] = {
+    ObjectionCode.BASE: (
+        r"\bbaselines?\b",
+        r"\bcomparators?\b",
+        r"\bcompar(?:e|es|ed|ing|ison|isons)\b",
+        r"\bmatched (?:resources|compute|tuning|hyperparameters|budget)\b",
+        r"\btuning\b",
+        r"\bstate[- ]of[- ]the[- ]art\b",
+        r"\bsota\b",
+    ),
+    ObjectionCode.ABL: (
+        r"\bablation(?:s)?\b",
+        r"\bwhich (?:part|component|module)\b",
+        r"\battribut(?:e|ed|ion)\b",
+        r"\bsensitivity (?:analysis|test)\b",
+    ),
+    ObjectionCode.STAT: (
+        r"\bvariance\b",
+        r"\bstatistical(?:ly)?\b",
+        r"\bsignificance\b",
+        r"\bconfidence intervals?\b",
+        r"\berror bars?\b",
+        r"\bconfound(?:s|ed|ing)?\b",
+        r"\bleakage\b",
+        r"\brandom seeds?\b",
+        r"\bmultiple seeds?\b",
+        r"\bdifferent seeds?\b",
+        r"\bsample sizes?\b",
+        r"\bp[- ]values?\b",
+        r"\bstandard deviations?\b",
+        r"\brepeated (?:runs|trials|experiments)\b",
+    ),
+    ObjectionCode.SCALE: (
+        r"\bscal(?:e|es|ing|ability)\b",
+        r"\blarger models?\b",
+        r"\bsmaller models?\b",
+        r"\bmodel sizes?\b",
+        r"\bnumber of parameters\b",
+    ),
+    ObjectionCode.GEN: (
+        r"\bgenerali[sz](?:e|es|ed|ation|ability)\b",
+        r"\bexternal validity\b",
+        r"\bonly (?:one|a single|single) (?:dataset|domain|task|benchmark|model)\b",
+        r"\bsingle dataset\b",
+        r"\bother domains?\b",
+        r"\bdifferent domains?\b",
+        r"\bcross[- ]domain\b",
+        r"\btransfer(?:ability)?\b",
+        r"\brobustness\b",
+    ),
+    ObjectionCode.THEORY: (
+        r"\bproofs?\b",
+        r"\btheorems?\b",
+        r"\blemma(?:s)?\b",
+        r"\bpropositions?\b",
+        r"\bderivations?\b",
+        r"\btheoretical (?:analysis|guarantee|guarantees|result|results|justification|claim|claims|framework)\b",
+        r"\bformal (?:proof|analysis|guarantee|derivation|treatment)\b",
+        r"\bassumptions?\b",
+        r"\b(?:upper|lower|error|worst[- ]case) bounds?\b",
+        r"\bconvergence (?:proof|rate|guarantee|analysis)\b",
+        r"\bcounterexamples?\b",
+        r"\bmathematical(?:ly)?\b",
+        r"\bcorrectness\b",
+    ),
+    ObjectionCode.COST: (
+        r"\blatency\b",
+        r"\bruntime\b",
+        r"\bwall[- ]clock\b",
+        r"\bthroughput\b",
+        (
+            r"\b(?:computational|compute|memory|storage|communication|training|inference"
+            r"|query|time|energy|gpu|cpu|monetary|financial) costs?\b"
+        ),
+        r"\bcost[- ]effective\b",
+        r"\bexpensive\b",
+        r"\bgpu[- ]hours?\b",
+        r"\bflops?\b",
+        r"\bmemory (?:usage|footprint|consumption|cost)\b",
+        r"\benergy (?:consumption|cost|savings)\b",
+        r"\b(?:computational|compute|memory|training|inference|query|energy|cost) efficiency\b",
+        r"\befficiency gains?\b",
+        r"\btoo slow\b",
+    ),
+    ObjectionCode.NOV: (
+        r"\bnovelty\b",
+        r"\bprior work\b",
+        r"\bincremental\b",
+        r"\bnot (?:sufficiently )?new\b",
+        r"\bsimilar (?:to|ideas?|approach(?:es)?)\b",
+        r"\blimited (?:novelty|contribution)\b",
+        r"\b(?:marginal|minor) (?:contribution|improvement)\b",
+        r"\bdifference (?:from|to) prior\b",
+    ),
+    ObjectionCode.COMM: (
+        r"\bunclear\b",
+        r"\bclarity\b",
+        r"\bpresentation\b",
+        r"\bconfusing\b",
+        r"\btypos?\b",
+        r"\bambiguous\b",
+        r"\bpoorly written\b",
+        r"\bdefinitions?\b",
+        r"\bnotation(?:al)?\b",
+        r"\bgrammar\b",
+        r"\bgrammatical\b",
+        r"\bformatting\b",
+        r"\breadab(?:le|ility)\b",
+        r"\borganization\b",
+    ),
+    ObjectionCode.DATA: (
+        r"\bdatasets?\b",
+        r"\bbenchmarks?\b",
+        r"\blabel noise\b",
+        r"\bdata quality\b",
+        r"\bcontamination\b",
+        r"\bannotations?\b",
+        r"\bclass imbalance\b",
+    ),
+    ObjectionCode.INTEGRITY: (
+        r"\bintegrity\b",
+        r"\bfabricat",
+        r"\bplagiar",
+        r"\bcannot (?:be )?reproduc",
+        r"\bsuspicious\b",
+        r"\bethic(?:s|al)\b",
+        r"\bmisconduct\b",
+        r"\breproducib(?:le|ility)\b",
+    ),
+}
+_COMPILED_TAXONOMY: Mapping[ObjectionCode, tuple[re.Pattern[str], ...]] = {
+    code: tuple(re.compile(pattern, re.IGNORECASE) for pattern in patterns)
+    for code, patterns in TAXONOMY_PATTERNS.items()
+}
+
+_PRESENTATION_CUE = re.compile(
+    r"\b(?:typos?|grammar|grammatical|formatting|notation|notational|presentation"
+    r"|clarity|unclear|confusing|readability|readable|well[- ]written|poorly written"
+    r"|writing)\b",
+    re.IGNORECASE,
+)
+_THEORY_PROBLEM = re.compile(
+    r"\b(?:wrong|incorrect|missing|unproven|false|flawed|invalid|unjustified|questionable"
+    r"|does not hold|not correct)\b",
+    re.IGNORECASE,
+)
+_POINTER_LINE = re.compile(
+    r"^(?:please\s+)?(?:see|refer(?:\s+to)?|check(?:\s+out)?|look\s+at|read)\s+(?:the\s+)?"
+    r"(?:weakness(?:es)?|questions?|below|above|paper|details?|sections?|reviews?)[.!]?$",
+    re.IGNORECASE,
+)
+_PLACEHOLDER_LINE = re.compile(r"^(?:n/?a|none|nothing|no comments?|[-–—?.!]+)$", re.IGNORECASE)
+
+_REVIEW_SPAN_FIELDS: tuple[str, ...] = (
+    "weaknesses",
+    "questions",
+    "summary",
+    "review_text",
+    "strengths",
 )
 
 
@@ -384,8 +583,14 @@ def _render_review_document(row: RealSeedRow) -> RetainedDocument:
 
     add("meta-review", row.meta_review)
     for review in row.reviews:
+        wrote_text = False
         for field_name in TEXT_FIELDS:
-            add(f"review/{review.id}/{field_name}", getattr(review, field_name) or "")
+            text = getattr(review, field_name) or ""
+            if text.strip():
+                wrote_text = True
+            add(f"review/{review.id}/{field_name}", text)
+        if not wrote_text:
+            add(f"review/{review.id}/empty", NO_REVIEW_TEXT)
     return RetainedDocument(text="".join(parts), blocks=tuple(blocks))
 
 
@@ -435,18 +640,61 @@ def confidence_from_confidence(confidence: str | None) -> int:
     return max(0, min(4, parsed - 1))
 
 
-def agreement_from_ratings(ratings: Sequence[int], own: int | None) -> int:
-    if own is None:
-        return 0
-    if len(ratings) < 2:
-        return 4
-    spread = max(ratings) - min(ratings)
-    return max(0, min(4, 4 - spread // 2))
+def agreement_from_confidence(confidence: str | None) -> int:
+    """Agreement from the confidence score: the seed has no agreement field."""
+    return confidence_from_confidence(confidence)
+
+
+def _is_filler(text: str) -> bool:
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    return bool(lines) and all(
+        _POINTER_LINE.match(line) or _PLACEHOLDER_LINE.match(line) for line in lines
+    )
+
+
+def is_low_information(text: str) -> bool:
+    """True when the text is empty or only pointers/placeholders."""
+    stripped = text.strip()
+    return not stripped or _is_filler(stripped)
+
+
+def review_issue_text(review: SeedReview) -> str:
+    """The objection-bearing text: weaknesses + questions, else the review body."""
+    text = "\n".join(
+        part for part in (review.weaknesses, review.questions) if part and part.strip()
+    )
+    if is_low_information(text) and (review.review_text or "").strip():
+        text = review.review_text or ""
+    return text
+
+
+def taxonomy_text(review: SeedReview) -> str:
+    """The text the taxonomy is assigned from: weaknesses, questions, summary, in order."""
+    text = "\n".join(
+        part
+        for part in (review.weaknesses, review.questions, review.summary)
+        if part and part.strip()
+    )
+    if is_low_information(text) and (review.review_text or "").strip():
+        text = review.review_text or ""
+    return text
 
 
 def taxonomy_for(text: str) -> tuple[ObjectionCode, ...]:
-    codes = rule_codes(text)
-    return codes or (ObjectionCode.OTHER,)
+    if is_low_information(text):
+        return (ObjectionCode.OTHER,)
+    codes = tuple(
+        code
+        for code, patterns in _COMPILED_TAXONOMY.items()
+        if any(pattern.search(text) for pattern in patterns)
+    )
+    if (
+        ObjectionCode.THEORY in codes
+        and _PRESENTATION_CUE.search(text)
+        and not _THEORY_PROBLEM.search(text)
+    ):
+        codes = tuple(code for code in codes if code is not ObjectionCode.THEORY)
+    return codes or (ObjectionCode.BASE,)
 
 
 @dataclass
@@ -457,8 +705,13 @@ class _ClaimHandle:
     text: str
 
 
-def _raises_concerns(review: SeedReview) -> bool:
-    return bool((review.weaknesses or "").strip() or (review.questions or "").strip())
+def _review_span_locators(review: SeedReview) -> tuple[str, ...]:
+    locators = tuple(
+        f"review/{review.id}/{field_name}"
+        for field_name in _REVIEW_SPAN_FIELDS
+        if (getattr(review, field_name) or "").strip()
+    )
+    return locators or (f"review/{review.id}/empty",)
 
 
 @dataclass(frozen=True)
@@ -698,28 +951,14 @@ class RealSeedImporter:
         spans: Mapping[str, EvidenceSpan],
         claims: Sequence[Claim],
     ) -> tuple[Criticism, ...]:
-        ratings = [
-            parsed
-            for review in row.reviews
-            if (parsed := _leading_int(review.rating)) is not None
-        ]
         claim_refs = tuple(_ClaimHandle(claim.id, claim.text) for claim in claims)
         criticisms: list[Criticism] = []
         for review in row.reviews:
-            issue_text = (
-                "\n".join(
-                    part for part in (review.weaknesses, review.questions) if part and part.strip()
-                )
-                or review.review_text
-                or review.summary
-                or ""
-            )
+            issue_text = review_issue_text(review)
+            low_information = is_low_information(issue_text)
             evidence_ids = tuple(
                 spans[locator].id
-                for locator in (
-                    f"review/{review.id}/weaknesses",
-                    f"review/{review.id}/questions",
-                )
+                for locator in _review_span_locators(review)
                 if locator in spans
             )
             criticisms.append(
@@ -731,14 +970,18 @@ class RealSeedImporter:
                         source_note=f"hf-seed:{row.forum}:review:{review.id}",
                         speaker_type="reviewer",
                         claim_ids=link_claims(issue_text, claim_refs),
-                        taxonomy=taxonomy_for(issue_text),
-                        severity=severity_from_rating(review.rating),
-                        agreement=agreement_from_ratings(ratings, _leading_int(review.rating)),
-                        confidence=confidence_from_confidence(review.confidence),
+                        taxonomy=taxonomy_for(taxonomy_text(review)),
+                        severity=0 if low_information else severity_from_rating(review.rating),
+                        agreement=(
+                            0 if low_information else agreement_from_confidence(review.confidence)
+                        ),
+                        confidence=(
+                            0 if low_information else confidence_from_confidence(review.confidence)
+                        ),
                         current_status=(
-                            ObjectionState.UNRESOLVED
-                            if _raises_concerns(review)
-                            else ObjectionState.EXTRACTED
+                            ObjectionState.EXTRACTED
+                            if low_information
+                            else ObjectionState.UNRESOLVED
                         ),
                         evidence_ids=evidence_ids,
                     )
@@ -747,6 +990,7 @@ class RealSeedImporter:
 
         if row.meta_review.strip():
             meta_span = spans.get("meta-review")
+            low_information = is_low_information(row.meta_review)
             criticisms.append(
                 await self._store.criticisms.create(
                     Criticism(
@@ -757,9 +1001,9 @@ class RealSeedImporter:
                         speaker_type="meta_review",
                         claim_ids=link_claims(row.meta_review, claim_refs),
                         taxonomy=taxonomy_for(row.meta_review),
-                        severity=assess_severity(row.meta_review),
-                        agreement=1,
-                        confidence=assess_confidence(row.meta_review),
+                        severity=0 if low_information else assess_severity(row.meta_review),
+                        agreement=0 if low_information else 1,
+                        confidence=0 if low_information else assess_confidence(row.meta_review),
                         current_status=ObjectionState.UNRESOLVED,
                         evidence_ids=(meta_span.id,) if meta_span is not None else (),
                     )

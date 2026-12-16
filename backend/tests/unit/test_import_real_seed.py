@@ -1,10 +1,15 @@
-"""Task H: real seed importer (spec sections 4.1 IN-01, 4.2 and 5.2; ruling R20).
+"""Tasks H and J: real seed importer (spec sections 4.1 IN-01, 4.2, 5.1 and 5.2).
 
 The three-row fixture in ``tests/fixtures/seed_real`` is cut from the real
 ``scratch/hf-seed`` files; ``source.json`` records the source dataset and the
 sha256 of both files at cut time. Tests mutate copies of it to exercise every
 exclusion reason, and import it into the in-memory store to assert the mapping,
 span resolution and idempotency behaviour a consumer depends on.
+
+Task J adds the quality invariants: every reviewer criticism links at least one
+evidence span that resolves against the retained review text, the taxonomy is
+assigned from weaknesses + questions + summary with the documented mapping, and
+low-information reviews are flagged with zero weight signals.
 """
 
 from __future__ import annotations
@@ -19,18 +24,22 @@ from typing import Any
 
 import pytest
 
+from app.domain.seed import SeedReview
 from app.domain.types import DecisionCategory, DecisionLabelSource, ObjectionCode, ObjectionState
 from app.ingest.real_seed import (
+    TAXONOMY_PATTERNS,
     ExclusionReason,
     ImportReport,
     RealSeedCorpus,
     RealSeedImporter,
     SpanResolutionError,
-    agreement_from_ratings,
+    agreement_from_confidence,
     confidence_from_confidence,
+    is_low_information,
     resolve_span,
     severity_from_rating,
     taxonomy_for,
+    taxonomy_text,
 )
 from app.shared.idempotency import canonical_request_digest
 from tests.support.memory_store import InMemoryStore
@@ -312,6 +321,75 @@ async def test_criticisms_cover_reviews_and_meta_reviews_without_resolving_anyth
     assert len(reviewer) == 3 * 3
 
 
+async def test_every_criticism_links_a_resolvable_span_and_every_paper_is_attributed() -> None:
+    store, project_id, _ = await _import()
+
+    criticisms, _ = await store.criticisms.list(project_id, limit=10_000)
+    spans, _ = await store.evidence_spans.list(project_id, limit=10_000)
+    spans_by_id = {span.id: span for span in spans}
+    for criticism in criticisms:
+        assert criticism.evidence_ids, criticism.source_note
+        for span_id in criticism.evidence_ids:
+            span = spans_by_id[span_id]
+            retained = store.artifacts.blobs[span.artifact_digest].decode("utf-8")
+            assert resolve_span(retained, span)
+
+    works, _ = await store.works.list(project_id)
+    versions, _ = await store.versions.list(project_id)
+    work_of_version = {version.id: version.work_id for version in versions}
+    attributed_works = {
+        work_of_version[spans_by_id[span_id].version_id]
+        for criticism in criticisms
+        if criticism.speaker_type == "reviewer"
+        for span_id in criticism.evidence_ids
+    }
+    assert attributed_works == {work.id for work in works}
+
+
+@pytest.mark.parametrize("questions", ["Please refer to the weaknesses.", ""])
+async def test_low_information_review_is_flagged_and_weighs_nothing(
+    tmp_path: Path, questions: str
+) -> None:
+    review_id = "E23S76vTdl"
+
+    def mutate(dataset: list[dict[str, Any]], manifest: list[dict[str, Any]]) -> None:
+        row = _by_forum(dataset)[FORUMS[2]]
+        review = next(item for item in row["reviews"] if item["id"] == review_id)
+        for field in ("summary", "strengths", "weaknesses", "review_text"):
+            review[field] = ""
+        review["questions"] = questions
+        review["rating"] = "10: strong accept"
+        review["confidence"] = "5: absolutely certain"
+
+    store = InMemoryStore.create()
+    project_id = uuid.uuid4()
+    await RealSeedImporter(store, project_id=project_id).import_corpus(
+        RealSeedCorpus(_mutated_seed(tmp_path, mutate))
+    )
+
+    criticisms, _ = await store.criticisms.list(project_id, limit=10_000)
+    flagged = next(c for c in criticisms if c.source_note.endswith(f"review:{review_id}"))
+    assert flagged.taxonomy == (ObjectionCode.OTHER,)
+    assert (flagged.severity, flagged.agreement, flagged.confidence) == (0, 0, 0)
+    assert flagged.evidence_ids
+
+    spans_by_id = {
+        span.id: span for span in (await store.evidence_spans.list(project_id, limit=10_000))[0]
+    }
+    for span_id in flagged.evidence_ids:
+        span = spans_by_id[span_id]
+        retained = store.artifacts.blobs[span.artifact_digest].decode("utf-8")
+        resolve_span(retained, span)
+
+    informative = next(
+        c
+        for c in criticisms
+        if c.speaker_type == "reviewer" and c.source_note != flagged.source_note
+        and (c.agreement or c.confidence)
+    )
+    assert informative.agreement == informative.confidence
+
+
 async def test_abstract_is_retained_and_claims_resolve_without_a_model() -> None:
     store, project_id, report = await _import()
 
@@ -380,7 +458,7 @@ async def test_exclusions_report_is_json_with_every_reason(tmp_path: Path) -> No
     }
 
 
-def test_rating_mapping_is_documented_and_missing_values_are_zero() -> None:
+def test_rating_maps_to_severity_and_confidence_maps_to_agreement_and_confidence() -> None:
     assert severity_from_rating(None) == 0
     assert severity_from_rating("") == 0
     assert severity_from_rating("1: strong reject") == 4
@@ -394,15 +472,76 @@ def test_rating_mapping_is_documented_and_missing_values_are_zero() -> None:
     assert confidence_from_confidence("3: fairly confident") == 2
     assert confidence_from_confidence("5: absolutely certain") == 4
 
-    assert agreement_from_ratings((), None) == 0
-    assert agreement_from_ratings((5,), 5) == 4
-    assert agreement_from_ratings((1, 5), 5) == 2
-    assert agreement_from_ratings((1, 10), 1) == 0
+    assert agreement_from_confidence(None) == 0
+    assert agreement_from_confidence("1: educated guess") == 0
+    assert agreement_from_confidence("3: fairly confident") == 2
+    assert agreement_from_confidence("5: absolutely certain") == 4
 
 
-def test_taxonomy_heuristic_reuses_the_extract_rules() -> None:
-    assert "BASE" in {code.value for code in taxonomy_for("The baseline comparison is missing")}
+def test_taxonomy_mapping_is_documented_for_every_code() -> None:
+    import app.ingest.real_seed as module
+
+    doc = module.__doc__ or ""
+    for code in ObjectionCode:
+        assert f"| {code.value} |" in doc
+    assert set(TAXONOMY_PATTERNS) == set(ObjectionCode) - {ObjectionCode.OTHER}
+    assert all(TAXONOMY_PATTERNS[code] for code in TAXONOMY_PATTERNS)
+    assert "rating -> severity" in doc
+    assert "confidence -> agreement and confidence" in doc
+    assert "low-information" in doc
+
+
+def test_taxonomy_text_joins_fields_in_order_and_falls_back_to_the_body() -> None:
+    review = SeedReview(id="r1", weaknesses="weak", questions="question", summary="summary")
+    assert taxonomy_text(review) == "weak\nquestion\nsummary"
+
+    assert taxonomy_text(SeedReview(id="r2", review_text="the body")) == "the body"
+    assert taxonomy_text(SeedReview(id="r3")) == ""
+
+
+def test_taxonomy_reads_questions_and_summary_not_only_weaknesses() -> None:
+    from_summary = taxonomy_for(taxonomy_text(SeedReview(id="r1", summary="No baseline comparison")))
+    assert ObjectionCode.BASE in from_summary
+
+    from_questions = taxonomy_for(
+        taxonomy_text(SeedReview(id="r2", questions="No error bars or significance tests"))
+    )
+    assert ObjectionCode.STAT in from_questions
+
+
+def test_presentation_complaints_do_not_map_to_theory() -> None:
+    for text in (
+        "There are many typos and the formatting is poor.",
+        "The notation in Theorem 2 is confusing.",
+        "The presentation of the proof section has typos.",
+        "The paper is not well written and the assumptions are hard to follow.",
+    ):
+        assert ObjectionCode.THEORY not in taxonomy_for(text), text
+
+    assert ObjectionCode.THEORY in taxonomy_for("The proof of Theorem 2 is wrong.")
+    assert ObjectionCode.THEORY in taxonomy_for("The derivation assumes the data is Gaussian.")
+
+
+def test_cost_maps_only_resource_remarks() -> None:
+    assert ObjectionCode.COST not in taxonomy_for("This is done at the cost of accuracy.")
+    assert ObjectionCode.COST not in taxonomy_for("The ICA cost function is differentiable.")
+    assert ObjectionCode.COST in taxonomy_for("Inference latency and GPU memory are too high.")
+    assert ObjectionCode.COST in taxonomy_for("The training cost is not reported.")
+    assert ObjectionCode.COST in taxonomy_for("The method is too slow for deployment.")
+
+
+def test_taxonomy_defaults_to_base_only_for_informative_text() -> None:
     assert taxonomy_for("") == (ObjectionCode.OTHER,)
+    assert taxonomy_for("Please refer to the weaknesses.") == (ObjectionCode.OTHER,)
+    assert taxonomy_for("The authors study an important problem.") == (ObjectionCode.BASE,)
+
+
+def test_low_information_reviews_are_recognized() -> None:
+    assert is_low_information("")
+    assert is_low_information("Please refer to the weaknesses.")
+    assert is_low_information("None")
+    assert is_low_information("See above.")
+    assert not is_low_information("The proof of Theorem 2 is missing.")
 
 
 def test_span_resolution_rejects_a_tampered_span() -> None:
