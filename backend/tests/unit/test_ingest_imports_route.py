@@ -12,11 +12,13 @@ from fastapi import FastAPI
 from httpx import ASGITransport, AsyncClient
 
 from app.api.routes import ingest_routes
+from app.domain.states import check_transition
 from app.domain.types import (
     DecisionCategory,
     RightsDecision,
     RightsUse,
     SourceVersionState,
+    TransitionRecord,
 )
 from app.ingest.adapter import (
     Checkpoint,
@@ -212,6 +214,7 @@ class PagedScriptedAdapter:
         next_cursor = (
             str(start + self.page_size) if start + self.page_size < len(self.ids) else None
         )
+        self._cursor = next_cursor
         return DiscoveryPage(
             cursor=effective,
             next_cursor=next_cursor,
@@ -580,14 +583,23 @@ async def test_normalized_metadata_and_rights_are_persisted(
 
     assert version.rights_id is not None
     events = await memory_store.audit.list_for(project_id, version.id)
-    assert len(events) == 1
-    event = events[0]
-    assert event.operation == "corpus.imported"
-    assert version.rights_id != event.id
-    reason = json.loads(event.reason)
+    assert {event.operation for event in events} == {
+        "corpus.imported",
+        "version.state_changed",
+    }
+    imported = next(event for event in events if event.operation == "corpus.imported")
+    changed = next(event for event in events if event.operation == "version.state_changed")
+    assert version.rights_id != imported.id
+    reason = json.loads(imported.reason)
     assert reason["rights_id"] == str(version.rights_id)
     assert reason["raw_digest"] == version.digest
     assert reason["rights_status"] == "allowed"
+
+    transition = TransitionRecord.model_validate_json(changed.reason)
+    assert changed.prior_revision == transition.previous_revision == 1
+    assert transition.new_revision == 2
+    assert version.revision == 2
+    check_transition("source_version", "registered", version.state.value, transition)
 
     stored = json.loads(
         await memory_store.artifacts.get(
@@ -599,7 +611,7 @@ async def test_normalized_metadata_and_rights_are_persisted(
     decisions = {record["use"]: record["decision"] for record in stored["rights"]}
     assert decisions["metadata_indexing"] == "allowed"
     assert decisions["local_storage"] == "allowed"
-    assert decisions["external_model_transfer"] == "denied"
+    assert decisions["external_model_transfer"] == "unknown"
 
     rights_record = json.loads(
         await memory_store.artifacts.get(
@@ -742,7 +754,7 @@ async def test_checkpoint_resume_starts_from_last_committed_cursor(
     assert committed.cursor is None
 
 
-async def test_failed_import_releases_the_ledger_reservation(
+async def test_failed_import_keeps_one_reservation_for_the_retry(
     lenient_client: AsyncClient,
     import_app: FastAPI,
     memory_store: InMemoryStore,
@@ -757,7 +769,7 @@ async def test_failed_import_releases_the_ledger_reservation(
     )
 
     assert response.status_code == 500
-    assert await memory_store.ledger.available(project_id) == 10_000.0
+    assert await memory_store.ledger.available(project_id) == 10_000.0 - 2.5
 
     adapter.discover_error = None
     retry = await lenient_client.post(
@@ -765,6 +777,7 @@ async def test_failed_import_releases_the_ledger_reservation(
     )
 
     assert retry.status_code == 202
+    # The retry reuses the deterministic reservation and settles it once.
     assert await memory_store.ledger.available(project_id) == 10_000.0 - 2.5
 
 
@@ -843,7 +856,7 @@ async def test_mid_discovery_failure_resumes_without_losing_pages(
     assert first.status_code == 429
     versions, _ = await memory_store.versions.list(project_id)
     assert [version.external_id for version in versions] == ["p1"]
-    assert await memory_store.ledger.available(project_id) == 10_000.0
+    assert await memory_store.ledger.available(project_id) == 10_000.0 - 2.5
 
     second = await import_client.post(
         f"/v1/projects/{project_id}/imports", json=_body(), headers=_headers()
@@ -854,6 +867,7 @@ async def test_mid_discovery_failure_resumes_without_losing_pages(
     external_ids = [version.external_id for version in versions]
     assert sorted(external_ids) == ["p1", "p2", "p3"]
     assert len(external_ids) == len(set(external_ids))
+    assert await memory_store.ledger.available(project_id) == 10_000.0 - 2.5
 
 
 async def test_job_status_is_limited_to_submitter_or_privileged_role(
@@ -920,3 +934,32 @@ async def test_imported_submissions_never_use_a_placeholder_year(
 
     assert submissions
     assert all(submission.year > 0 for submission in submissions)
+
+
+async def test_sealed_snapshot_over_the_fixture_corpus_is_non_empty(
+    import_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    imported = await import_client.post(
+        f"/v1/projects/{project_id}/imports",
+        json=_source_body("hf_seed"),
+        headers=_headers("seal-import"),
+    )
+    assert imported.status_code == 202, imported.text
+
+    sealed = await import_client.post(
+        f"/v1/projects/{project_id}/snapshots",
+        json={
+            "mode": "live_discovery",
+            "cutoff": None,
+            "filters": {},
+            "rights_version": "r16",
+        },
+        headers=_headers("seal-snapshot"),
+    )
+
+    assert sealed.status_code == 201, sealed.text
+    coverage = sealed.json()["coverage"]
+    assert coverage["included"] > 0
+    assert coverage["by_type"]["versions"] == 4
+    snapshots, _ = await memory_store.snapshots.list(project_id)
+    assert len(snapshots[0].permitted_record_ids) >= 4

@@ -1,12 +1,54 @@
 {
   "artefact": "arxiv",
   "records": [
-    {"use": "metadata_indexing", "decision": "allowed", "basis": "arXiv API metadata is public", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "local_storage", "decision": "allowed", "basis": "public preprints may be retained locally", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "model_processing", "decision": "unknown", "basis": "paper licences vary per submission", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "external_model_transfer", "decision": "unknown", "basis": "paper licences vary per submission", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "execution", "decision": "unknown", "basis": "no code artefacts in this source", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "excerpting", "decision": "unknown", "basis": "paper licences vary per submission", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "redistribution", "decision": "unknown", "basis": "paper licences vary per submission", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"}
+    {
+      "use": "metadata_indexing",
+      "decision": "allowed",
+      "basis": "synthetic fixture terms (arXiv fixture): metadata indexing is permitted for an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "local_storage",
+      "decision": "allowed",
+      "basis": "synthetic fixture terms (arXiv fixture): local storage is permitted for an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "model_processing",
+      "decision": "allowed",
+      "basis": "synthetic fixture terms (arXiv fixture): model processing is permitted for an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "excerpting",
+      "decision": "allowed",
+      "basis": "synthetic fixture terms (arXiv fixture): excerpting is permitted for an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "execution",
+      "decision": "unknown",
+      "basis": "synthetic fixture terms (arXiv fixture): execution is not implied by an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "external_model_transfer",
+      "decision": "unknown",
+      "basis": "synthetic fixture terms (arXiv fixture): external model transfer is not implied by an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "redistribution",
+      "decision": "unknown",
+      "basis": "synthetic fixture terms (arXiv fixture): redistribution is not implied by an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    }
   ]
 }

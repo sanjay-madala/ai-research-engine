@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 
 from app.api.deps import get_actor, get_idempotency_key, get_role, get_store, require_role
 from app.domain.errors import (
+    BudgetConflict,
     Conflict,
     DomainError,
     Forbidden,
@@ -32,6 +33,7 @@ from app.domain.errors import (
     RightsDenied,
     Throttled,
 )
+from app.domain.states import check_transition
 from app.domain.types import (
     AuditEvent,
     ErrorEnvelope,
@@ -41,8 +43,10 @@ from app.domain.types import (
     Role,
     SourceVersionState,
     Submission,
+    TransitionRecord,
     Version,
     Work,
+    utc_now,
 )
 from app.ingest.adapter import (
     Adapter,
@@ -183,6 +187,26 @@ def _as_domain_error(exc: SourceError) -> DomainError:
     return Conflict("source_unavailable", exc.message)
 
 
+async def _reserve_once(store: Store, reservation: LedgerEntry) -> None:
+    """Reserve under a deterministic id; a retried attempt is a no-op."""
+    try:
+        await store.ledger.reserve(reservation)
+    except BudgetConflict:
+        raise
+    except Conflict:
+        # The same deterministic reservation was already committed by an
+        # earlier attempt of this request. It is reused, never doubled.
+        pass
+
+
+async def _settle_once(store: Store, reservation_id: uuid.UUID, actual_cost: float) -> None:
+    try:
+        await store.ledger.settle(reservation_id, actual_cost)
+    except Conflict:
+        # A serialization retry settled this deterministic reservation already.
+        pass
+
+
 async def _existing_version_keys(
     store: Store, project_id: uuid.UUID
 ) -> set[tuple[str, str, str]]:
@@ -307,7 +331,7 @@ async def _run_import(
             works[canonical_id] = work
             report.works_created += 1
 
-        state = (
+        target_state = (
             SourceVersionState.VERIFIED
             if normalized.verified
             else SourceVersionState.QUARANTINED
@@ -327,7 +351,7 @@ async def _run_import(
             public_time=normalized.public_time,
             digest=raw.payload_digest,
             rights_id=rights_id,
-            state=state,
+            state=SourceVersionState.REGISTERED,
         )
         raw_ref = await store.artifacts.put(raw.payload, raw.content_type)
         metadata_ref = await store.artifacts.put(
@@ -344,6 +368,7 @@ async def _run_import(
             ).encode(),
             "application/json",
         )
+        await store.versions.create(version)
         await store.audit.append(
             AuditEvent(
                 project_id=project_id,
@@ -366,11 +391,49 @@ async def _run_import(
                 correlation_id=correlation_id,
             )
         )
-        await store.versions.create(version)
+        transition = TransitionRecord(
+            actor=actor,
+            timestamp=utc_now(),
+            previous_revision=version.revision,
+            new_revision=version.revision + 1,
+            reason=(
+                f"import {normalized.source} {normalized.external_id}@{normalized.revision}: "
+                f"{SourceVersionState.REGISTERED.value} -> {target_state.value}"
+            ),
+        )
+        check_transition(
+            "source_version",
+            SourceVersionState.REGISTERED.value,
+            target_state.value,
+            transition,
+        )
+        version = await store.versions.update(
+            version.model_copy(
+                update={
+                    "state": target_state,
+                    "revision": transition.new_revision,
+                    "updated_at": transition.timestamp,
+                }
+            ),
+            expected_revision=transition.previous_revision,
+        )
+        await store.audit.append(
+            AuditEvent(
+                project_id=project_id,
+                actor=actor,
+                provenance=provenance,
+                entity_type="version",
+                entity_id=version.id,
+                prior_revision=transition.previous_revision,
+                operation="version.state_changed",
+                reason=transition.model_dump_json(),
+                correlation_id=correlation_id,
+            )
+        )
         existing_versions.add(identity)
         report.versions_created += 1
         report.metadata_persisted += 1
-        if state is SourceVersionState.QUARANTINED:
+        if target_state is SourceVersionState.QUARANTINED:
             report.versions_quarantined += 1
         if year is None:
             report.submissions_without_year += 1
@@ -433,9 +496,6 @@ async def _run_import(
         page = await retry_async(partial(adapter.discover, cursor), sleep=sleep)
         for external_id in page.external_ids:
             await ingest_external_id(external_id)
-        # Commit the cursor only after this page's records are stored: a retry
-        # resumes here and can never skip an unprocessed page.
-        adapter.checkpoint()
         if page.next_cursor is None:
             break
         cursor = page.next_cursor
@@ -459,6 +519,27 @@ async def create_import(
     require_role(role, IMPORT_ROLES)
     store = get_store(request)
     corpus = get_corpus(request)
+    rate_usd = IMPORT_RATES_USD[IMPORT_RATE_VERSION]
+    # Deterministic ids: a serialization retry or a replayed request can never
+    # reserve twice or mint a second job for the same (project, key).
+    reservation_id = uuid.uuid5(
+        uuid.NAMESPACE_URL, f"import-reservation:{project_id}:{idempotency_key}"
+    )
+    job_id = uuid.uuid5(uuid.NAMESPACE_URL, f"import-job:{project_id}:{idempotency_key}")
+    reservation = LedgerEntry(
+        project_id=project_id,
+        actor=actor,
+        provenance=Provenance(source="imports", source_version=body.revision),
+        reservation_id=reservation_id,
+        currency="USD",
+        resource="import",
+        quantity=1.0,
+        # The memory ledger reads the amount from the rate-version suffix; a
+        # real ledger resolves IMPORT_RATE_VERSION against its rate table.
+        rate_version=f"{IMPORT_RATE_VERSION}={rate_usd}",
+        event_key=f"import:{project_id}:{idempotency_key}",
+    )
+    committed_adapters: list[Adapter] = []
 
     async def action() -> dict[str, object]:
         try:
@@ -490,23 +571,9 @@ async def create_import(
             body.source, InMemoryCheckpointStore()
         )
         adapter = corpus.adapter_for(body.source, checkpoints=checkpoints)
+        committed_adapters.append(adapter)
         sleep = get_sleep(request)
-        job_id = uuid.uuid4()
-        rate_usd = IMPORT_RATES_USD[IMPORT_RATE_VERSION]
-        reservation = LedgerEntry(
-            project_id=project_id,
-            actor=actor,
-            provenance=Provenance(source="imports", source_version=body.revision),
-            reservation_id=uuid.uuid4(),
-            currency="USD",
-            resource="import",
-            quantity=1.0,
-            # The memory ledger reads the amount from the rate-version suffix; a
-            # real ledger resolves IMPORT_RATE_VERSION against its rate table.
-            rate_version=f"{IMPORT_RATE_VERSION}={rate_usd}",
-            event_key=f"import:{idempotency_key}",
-        )
-        await store.ledger.reserve(reservation)
+        await _reserve_once(store, reservation)
         try:
             reconciliation = await _run_import(
                 adapter,
@@ -517,11 +584,11 @@ async def create_import(
                 correlation_id=job_id,
                 sleep=sleep,
             )
-        except BaseException as exc:
-            await store.ledger.release(reservation.reservation_id)
-            if isinstance(exc, SourceError):
-                raise _as_domain_error(exc) from exc
-            raise
+        except SourceError as exc:
+            raise _as_domain_error(exc) from exc
+        # The reservation stays active if the import fails: a same-key retry
+        # reuses the deterministic id and settles it exactly once.
+        await _settle_once(store, reservation.reservation_id, rate_usd)
 
         accepted = ImportAccepted(
             job_id=job_id,
@@ -541,6 +608,10 @@ async def create_import(
         ),
         action,
     )
+    # The cursor is committed only after the idempotency response is durable:
+    # a rolled-back import never leaves a cursor pointing past missing records.
+    if committed_adapters:
+        committed_adapters[-1].checkpoint()
     return ImportAccepted.model_validate(stored)
 
 

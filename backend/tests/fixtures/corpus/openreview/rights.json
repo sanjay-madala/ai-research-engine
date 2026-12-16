@@ -1,12 +1,54 @@
 {
   "artefact": "openreview",
   "records": [
-    {"use": "metadata_indexing", "decision": "allowed", "basis": "OpenReview terms permit metadata indexing", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "local_storage", "decision": "allowed", "basis": "public notes may be retained locally", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "model_processing", "decision": "unknown", "basis": "article and comment terms differ per venue", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "external_model_transfer", "decision": "unknown", "basis": "no venue-level permission recorded", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "execution", "decision": "denied", "basis": "no code execution permission", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "excerpting", "decision": "unknown", "basis": "readability terms differ from article terms", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"},
-    {"use": "redistribution", "decision": "denied", "basis": "notes are not redistributable wholesale", "checked_at": "2026-12-16T00:00:00Z", "responsible_role": "curator"}
+    {
+      "use": "metadata_indexing",
+      "decision": "allowed",
+      "basis": "synthetic fixture terms (OpenReview fixture): metadata indexing is permitted for an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "local_storage",
+      "decision": "allowed",
+      "basis": "synthetic fixture terms (OpenReview fixture): local storage is permitted for an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "model_processing",
+      "decision": "allowed",
+      "basis": "synthetic fixture terms (OpenReview fixture): model processing is permitted for an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "excerpting",
+      "decision": "allowed",
+      "basis": "synthetic fixture terms (OpenReview fixture): excerpting is permitted for an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "execution",
+      "decision": "unknown",
+      "basis": "synthetic fixture terms (OpenReview fixture): execution is not implied by an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "external_model_transfer",
+      "decision": "unknown",
+      "basis": "synthetic fixture terms (OpenReview fixture): external model transfer is not implied by an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    },
+    {
+      "use": "redistribution",
+      "decision": "unknown",
+      "basis": "synthetic fixture terms (OpenReview fixture): redistribution is not implied by an internal pilot snapshot",
+      "checked_at": "2026-12-16T00:00:00Z",
+      "responsible_role": "curator"
+    }
   ]
 }

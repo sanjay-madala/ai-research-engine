@@ -57,7 +57,39 @@ def test_adapters_carry_the_source_rights_matrix() -> None:
 
     assert decisions[RightsUse.METADATA_INDEXING] is RightsDecision.ALLOWED
     assert decisions[RightsUse.LOCAL_STORAGE] is RightsDecision.ALLOWED
-    assert decisions[RightsUse.EXTERNAL_MODEL_TRANSFER] is RightsDecision.DENIED
+    assert decisions[RightsUse.MODEL_PROCESSING] is RightsDecision.ALLOWED
+    assert decisions[RightsUse.EXCERPTING] is RightsDecision.ALLOWED
+    assert decisions[RightsUse.EXTERNAL_MODEL_TRANSFER] is RightsDecision.UNKNOWN
+
+
+def test_every_rights_declaration_follows_the_r16_snapshot_policy() -> None:
+    corpus = _corpus()
+    implied = (
+        RightsUse.METADATA_INDEXING,
+        RightsUse.LOCAL_STORAGE,
+        RightsUse.MODEL_PROCESSING,
+        RightsUse.EXCERPTING,
+    )
+    not_implied = (
+        RightsUse.EXECUTION,
+        RightsUse.EXTERNAL_MODEL_TRANSFER,
+        RightsUse.REDISTRIBUTION,
+    )
+    declared_sources = [
+        source
+        for source in corpus.source_names()
+        if (corpus.source_root(source) / "rights.json").exists()
+    ]
+
+    assert declared_sources
+    for source in declared_sources:
+        matrix = corpus.rights_matrix(source)
+        for use in implied:
+            assert matrix.decision(source, use) is RightsDecision.ALLOWED, (source, use)
+        for use in not_implied:
+            assert matrix.decision(source, use) is RightsDecision.UNKNOWN, (source, use)
+        for record in matrix.records(source):
+            assert "synthetic fixture terms" in record.basis, (source, record.use)
 
 
 def test_manual_source_has_no_static_rights_matrix() -> None:
