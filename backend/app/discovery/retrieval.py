@@ -39,6 +39,7 @@ class SnapshotDoc:
     domain: str
     claim_ids: tuple[uuid.UUID, ...] = ()
     evidence_ids: tuple[uuid.UUID, ...] = ()
+    kind: str = "claim"
 
     @property
     def doc_id(self) -> str:

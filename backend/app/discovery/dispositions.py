@@ -1,54 +1,24 @@
 """Candidate disposition transitions (spec section 3.1).
 
-Closed candidates stay closed: every disposition must be a legal move in the
-candidate machine, and each move is captured as a domain ``TransitionRecord``
-(actor, previous and new revision, reason, evidence IDs).
+The candidate machine is owned by ``app.domain.states`` (R14); this module only
+plans a move: it builds the domain ``TransitionRecord``, asks the shared
+``check_transition`` to validate it, and annotates the candidate for the
+discovery list (abstention reason included).
 """
 
 from __future__ import annotations
 
 import uuid
-from collections.abc import Mapping
 
 from pydantic import BaseModel, ConfigDict
 
-from app.domain.errors import InvalidStateTransition
+from app.domain.states import MACHINES, check_transition
 from app.domain.types import Candidate, CandidateStatus, TransitionRecord
 
+CANDIDATE_MACHINE = MACHINES["candidate"]
 CLOSING_STATUSES = frozenset(
-    {
-        CandidateStatus.DUPLICATE,
-        CandidateStatus.ALREADY_ADDRESSED,
-        CandidateStatus.INFEASIBLE,
-        CandidateStatus.UNSUPPORTED,
-    }
+    status for status, next_states in CANDIDATE_MACHINE.items() if not next_states
 )
-
-CANDIDATE_TRANSITIONS: Mapping[CandidateStatus, frozenset[CandidateStatus]] = {
-    CandidateStatus.DRAFT: frozenset(CandidateStatus) - {CandidateStatus.DRAFT},
-    CandidateStatus.SCREENED: frozenset(CandidateStatus)
-    - {CandidateStatus.DRAFT, CandidateStatus.SCREENED},
-    CandidateStatus.SHORTLISTED: frozenset(
-        {
-            CandidateStatus.PROTOCOL_READY,
-            CandidateStatus.DEFERRED,
-            *CLOSING_STATUSES,
-        }
-    ),
-    CandidateStatus.DEFERRED: frozenset(
-        {
-            CandidateStatus.SCREENED,
-            CandidateStatus.SHORTLISTED,
-            CandidateStatus.PROTOCOL_READY,
-            *CLOSING_STATUSES,
-        }
-    ),
-    CandidateStatus.PROTOCOL_READY: frozenset({CandidateStatus.DEFERRED, *CLOSING_STATUSES}),
-    CandidateStatus.DUPLICATE: frozenset(),
-    CandidateStatus.ALREADY_ADDRESSED: frozenset(),
-    CandidateStatus.INFEASIBLE: frozenset(),
-    CandidateStatus.UNSUPPORTED: frozenset(),
-}
 
 
 class DispositionPlan(BaseModel):
@@ -66,9 +36,6 @@ def plan_disposition(
     comparison_ids: tuple[uuid.UUID, ...],
     actor: str,
 ) -> DispositionPlan:
-    allowed = CANDIDATE_TRANSITIONS.get(candidate.status, frozenset())
-    if decision not in allowed:
-        raise InvalidStateTransition("candidate", candidate.status.value, decision.value)
     record = TransitionRecord(
         actor=actor,
         previous_revision=candidate.revision,
@@ -76,6 +43,7 @@ def plan_disposition(
         reason=reason,
         evidence_ids=comparison_ids,
     )
+    check_transition("candidate", candidate.status, decision, record)
     updated = candidate.model_copy(
         update={
             "status": decision,
@@ -83,7 +51,9 @@ def plan_disposition(
             "updated_at": record.timestamp,
             "actor": actor,
             "abstain_reason": (
-                reason if decision in CLOSING_STATUSES or decision is CandidateStatus.DEFERRED else None
+                reason
+                if decision in CLOSING_STATUSES or decision is CandidateStatus.DEFERRED
+                else None
             ),
         }
     )

@@ -46,6 +46,12 @@ def validate_run_request(request: DiscoveryRunRequest, snapshot: Snapshot) -> No
             "live search is not allowed against a replay snapshot",
             field="allow_live_search",
         )
+    if snapshot.mode is Mode.HISTORICAL_REPLAY and snapshot.sealed_at is None:
+        raise InvalidScientificInput(
+            "snapshot_unsealed",
+            "a run against a replay snapshot requires the snapshot to be sealed",
+            field="snapshot_id",
+        )
     if request.mode is not snapshot.mode:
         raise InvalidScientificInput(
             "mode_snapshot_mismatch",
