@@ -31,8 +31,8 @@ function NotFound({ path }: { path: string }) {
 export function App({ api, projectId, analysisApi }: AppProps) {
   const route = useRoute()
   const analysis = useMemo(
-    () => analysisApi ?? createAnalysisApi({ baseUrl: apiBaseUrlFromEnv() }),
-    [analysisApi],
+    () => analysisApi ?? createAnalysisApi({ baseUrl: apiBaseUrlFromEnv(), projectId }),
+    [analysisApi, projectId],
   )
 
   useEffect(() => {

@@ -1,6 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
-import { createAnalysisApi } from '../../api/analysis'
+import { createAnalysisApi, DEFAULT_ANALYSIS_PROJECT_ID } from '../../api/analysis'
 import type { QAResponse } from '../../api/analysis'
 import { jsonResponse, stubFetch } from '../../test/fixtures'
 import { QAPanel } from '../QAPanel'
@@ -52,7 +52,7 @@ describe('QAPanel', () => {
       'Dossier 1 [1] reports calibration holds after recalibration.',
     )
     const [url, init] = fetchMock.mock.calls[0]
-    expect(new URL(String(url)).pathname).toBe('/analysis/qa')
+    expect(new URL(String(url)).pathname).toBe(`/projects/${DEFAULT_ANALYSIS_PROJECT_ID}/analysis/qa`)
     expect(init?.method).toBe('POST')
     expect(JSON.parse(String(init?.body))).toMatchObject({
       question: 'Does calibration hold after recalibration?',

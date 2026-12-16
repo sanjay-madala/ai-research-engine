@@ -11,6 +11,8 @@ import { ApiError, DEFAULT_API_BASE_URL } from './client'
 import type { ApiClientOptions } from './client'
 import type { ApiErrorEnvelope } from './types'
 
+export const DEFAULT_ANALYSIS_PROJECT_ID = '00000000-0000-4000-8000-000000000000'
+
 export interface DossierSummary {
   rank: number
   forum: string
@@ -114,10 +116,17 @@ async function readErrorEnvelope(response: Response): Promise<ApiErrorEnvelope> 
   }
 }
 
-export function createAnalysisApi(options: ApiClientOptions = {}): AnalysisApi {
+export function createAnalysisApi(
+  options: ApiClientOptions & { projectId?: string } = {},
+): AnalysisApi {
   const baseUrl = normalizeBaseUrl(options.baseUrl ?? DEFAULT_API_BASE_URL)
   const actor = options.actor && options.actor.trim() !== '' ? options.actor : 'secondlook-ui'
   const role = options.role && options.role.trim() !== '' ? options.role : 'reader'
+  const projectId =
+    options.projectId && options.projectId.trim() !== ''
+      ? options.projectId.trim()
+      : DEFAULT_ANALYSIS_PROJECT_ID
+  const projectPath = `/projects/${encodeURIComponent(projectId)}`
   const fetchImpl: typeof fetch =
     options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
 
@@ -146,15 +155,15 @@ export function createAnalysisApi(options: ApiClientOptions = {}): AnalysisApi {
       if (query.cursor) params.set('cursor', query.cursor)
       if (query.limit !== undefined) params.set('limit', String(query.limit))
       const search = params.toString()
-      return request<DossierListResponse>(`/analysis/dossiers${search ? `?${search}` : ''}`)
+      return request<DossierListResponse>(`${projectPath}/analysis/dossiers${search ? `?${search}` : ''}`)
     },
 
     getDossier(rank: number) {
-      return request<DossierDetail>(`/analysis/dossiers/${encodeURIComponent(String(rank))}`)
+      return request<DossierDetail>(`${projectPath}/analysis/dossiers/${encodeURIComponent(String(rank))}`)
     },
 
     askQuestion(qa: QARequest) {
-      return request<QAResponse>('/analysis/qa', {
+      return request<QAResponse>(`${projectPath}/analysis/qa`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(qa),
