@@ -13,7 +13,7 @@ from app.domain.types import RightsDecision, RightsUse
 from app.ingest.hf_seed import HuggingFaceSeedAdapter
 from app.ingest.http import LiveSourceSettings
 from app.ingest.http_client import HttpxFetcher
-from app.ingest.retry import SourceIntegrityError
+from app.ingest.retry import ManifestMismatchError, SourceIntegrityError
 from app.ingest.rights_matrix import RightsMatrix
 
 SEED_URL = "https://huggingface.co/datasets/example/seed/resolve/9f2c0a1d4e"
@@ -167,3 +167,21 @@ async def test_live_reads_record_per_file_rights() -> None:
     assert decisions[RightsUse.MODEL_PROCESSING] is RightsDecision.UNKNOWN
     assert "Hugging Face Hub terms of service" in records[0].basis
     assert "2026-12-16" in records[0].basis
+
+
+@respx.mock
+async def test_live_seed_url_must_be_pinned_to_the_manifest_revision() -> None:
+    unpinned = "https://huggingface.co/datasets/example/seed/resolve/main"
+    respx.get(f"{unpinned}/dataset_card.json").mock(
+        return_value=httpx.Response(200, json=CARD)
+    )
+    settings = LiveSourceSettings()
+    adapter = HuggingFaceSeedAdapter(
+        None,
+        fetcher=HttpxFetcher(settings, sleep=lambda _: None),
+        settings=settings,
+        seed_url=unpinned,
+    )
+
+    with pytest.raises(ManifestMismatchError):
+        await adapter.discover()

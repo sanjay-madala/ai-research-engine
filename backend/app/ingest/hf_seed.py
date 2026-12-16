@@ -11,6 +11,7 @@ import hashlib
 import json
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlparse
 
 from pydantic import BaseModel, Field
 
@@ -123,8 +124,16 @@ class HuggingFaceSeedAdapter(LiveRightsRecorder, BaseAdapter):
     def manifest(self) -> DatasetCard:
         card = DatasetCard.model_validate_json(self._manifest_bytes())
         if self._fetcher is not None:
+            self._require_pinned_revision(card)
             self._record_fetch(self._manifest_bytes(), card.revision)
         return card
+
+    def _require_pinned_revision(self, card: DatasetCard) -> None:
+        seed_url = self._seed_url or ""
+        if f"/resolve/{card.revision}" not in urlparse(seed_url).path:
+            raise ManifestMismatchError(
+                f"seed_url {seed_url!r} is not pinned to the manifest revision {card.revision!r}"
+            )
 
     def _verified_bytes(self, relative: str, expected_sha256: str) -> bytes:
         data = self._read_bytes(relative)
