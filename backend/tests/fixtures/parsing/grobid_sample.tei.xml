@@ -1,0 +1,88 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TEI xmlns="http://www.tei-c.org/ns/1.0">
+  <teiHeader>
+    <fileDesc>
+      <titleStmt>
+        <title>Gated Encoders Revisited</title>
+      </titleStmt>
+      <publicationStmt>
+        <p>Recorded GROBID fixture for the parsing tests.</p>
+      </publicationStmt>
+      <sourceDesc>
+        <p>Synthetic fixture document; no real author or venue.</p>
+      </sourceDesc>
+    </fileDesc>
+  </teiHeader>
+  <text>
+    <body>
+      <div>
+        <head>1 Introduction</head>
+        <p>We revisit gated encoders. Previous work <ref target="#b0">[1]</ref> studied them.</p>
+      </div>
+      <div>
+        <head>2 Method</head>
+        <p>The gate selects tokens before encoding.</p>
+        <formula>g(x) = sigmoid(W x + b)</formula>
+        <div>
+          <head>2.1 Gate design</head>
+          <p>We use a single linear gate.</p>
+        </div>
+      </div>
+      <div>
+        <head>3 Results</head>
+        <p>The gated model wins on every dataset we tried.</p>
+        <table>
+          <row role="head">
+            <cell>Dataset</cell>
+            <cell>Accuracy</cell>
+          </row>
+          <row>
+            <cell>ImageNet</cell>
+            <cell>81.2</cell>
+          </row>
+          <row>
+            <cell>CIFAR-10</cell>
+            <cell>92.4</cell>
+          </row>
+        </table>
+      </div>
+      <div type="annex">
+        <head>Appendix A: Extra results</head>
+        <p>We assume the data are independent.</p>
+      </div>
+    </body>
+    <back>
+      <div>
+        <head>References</head>
+        <listBibl>
+          <biblStruct xml:id="b0">
+            <analytic>
+              <title>A paper</title>
+              <author>
+                <persName>Doe, J.</persName>
+              </author>
+            </analytic>
+            <monogr>
+              <imprint>
+                <date when="2020">2020</date>
+              </imprint>
+            </monogr>
+          </biblStruct>
+          <biblStruct xml:id="b1">
+            <analytic>
+              <title>Another paper</title>
+              <author>
+                <persName>Roe, R.</persName>
+              </author>
+            </analytic>
+            <monogr>
+              <imprint>
+                <date when="2021">2021</date>
+              </imprint>
+            </monogr>
+          </biblStruct>
+        </listBibl>
+      </div>
+    </back>
+  </text>
+</TEI>
