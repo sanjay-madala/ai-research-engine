@@ -8,6 +8,7 @@ order joined page by page, and every element offset resolves against it.
 from __future__ import annotations
 
 import io
+import logging
 import re
 from dataclasses import dataclass
 
@@ -29,9 +30,15 @@ from app.extract.parser import (
 
 PARSER_VERSION = "pdf-pypdf-pdfplumber/1.0"
 
+logger = logging.getLogger(__name__)
+
 _SUPPORTED_CONTENT_TYPES = frozenset({"application/pdf"})
 
-_NUMBERED_HEADING_RE = re.compile(r"^(\d+(?:\.\d+)*)\.?\s+([A-Za-z][^.]{0,90})$")
+_NUMBERED_HEADING_RE = re.compile(r"^(\d{1,2}(?:\.\d{1,2})*)\.?\s+([A-Z][^.]{0,90})$")
+_KEYWORD_HEADING_RE = re.compile(
+    r"^(references|bibliography|works cited|appendix|supplementary material)\b",
+    re.IGNORECASE,
+)
 _REFERENCES_HEADING_RE = re.compile(r"\b(references|bibliography|works cited)\b", re.IGNORECASE)
 _APPENDIX_HEADING_RE = re.compile(r"\b(appendix|supplementary material)\b", re.IGNORECASE)
 _REFERENCE_LABEL_RE = re.compile(r"^(\[\d+\]|\[\w[\w:.-]*\]|\d+\.)\s*")
@@ -65,7 +72,6 @@ class _RawTable:
     header: tuple[str, ...]
     rows: tuple[tuple[str, ...], ...]
     span: OffsetSpan
-    precise: bool
 
 
 class _SectionBuilder:
@@ -116,10 +122,7 @@ def _heading_level(line: str, *, allow_title: bool) -> int | None:
     if (
         len(stripped) <= 60
         and not stripped.endswith(".")
-        and (
-            _REFERENCES_HEADING_RE.search(stripped)
-            or _APPENDIX_HEADING_RE.search(stripped)
-        )
+        and _KEYWORD_HEADING_RE.match(stripped)
     ):
         return 1
     numbered = _NUMBERED_HEADING_RE.match(stripped)
@@ -132,8 +135,8 @@ def _heading_level(line: str, *, allow_title: bool) -> int | None:
     if (
         has_letters
         and stripped == stripped.upper()
-        and len(stripped) <= 80
-        and len(stripped.split()) <= 12
+        and len(stripped) <= 60
+        and len(stripped.split()) <= 6
     ):
         return 1
     if (
@@ -176,47 +179,70 @@ def _join_pages(page_texts: list[str]) -> tuple[str, list[tuple[int, int]]]:
     return "".join(parts), page_spans
 
 
-def _locate_table(
-    page_text: str, page_start: int, rows: list[tuple[str, ...]]
-) -> tuple[OffsetSpan, bool]:
-    cells = [cell for row in rows for cell in row if cell]
+def _locate_table(page_text: str, rows: list[tuple[str, ...]]) -> tuple[int, int] | None:
+    """Return the page-relative span of a table when every cell is found.
+
+    Cells are matched with flexible whitespace so line breaks inside a cell
+    (pypdf) still match the single-space rendering (pdfplumber). A table whose
+    cells cannot all be found in order is rejected rather than given a
+    silently partial or page-wide span.
+    """
+    position = 0
     begin: int | None = None
     end: int | None = None
-    position = 0
-    found_all = True
-    for cell in cells:
-        found = page_text.find(cell, position)
-        if found < 0:
-            found_all = False
-            break
-        if begin is None:
-            begin = found
-        end = found + len(cell)
-        position = end
+    for row in rows:
+        for cell in row:
+            words = cell.split()
+            if not words:
+                continue
+            pattern = re.compile(r"\s+".join(re.escape(word) for word in words))
+            match = pattern.search(page_text, position)
+            if match is None:
+                return None
+            if begin is None:
+                begin = match.start()
+            end = match.end()
+            position = end
     if begin is None or end is None:
-        return OffsetSpan(page_start, page_start + len(page_text)), False
-    return OffsetSpan(page_start + begin, page_start + end), found_all
+        return None
+    return begin, end
 
 
 def _extract_tables(
     content: bytes, page_texts: list[str], page_spans: list[tuple[int, int]]
 ) -> list[_RawTable]:
     tables: list[_RawTable] = []
-    with pdfplumber.open(io.BytesIO(content)) as pdf:
-        for page_index, page in enumerate(pdf.pages):
-            page_text = page_texts[page_index] if page_index < len(page_texts) else ""
-            page_start = page_spans[page_index][0] if page_index < len(page_spans) else 0
-            for raw_table in page.extract_tables():
-                rows = [
-                    tuple(" ".join((cell or "").split()) for cell in row) for row in raw_table
-                ]
-                rows = [row for row in rows if any(row)]
-                if not rows:
-                    continue
-                span, precise = _locate_table(page_text, page_start, rows)
-                tables.append(
-                    _RawTable(header=rows[0], rows=tuple(rows[1:]), span=span, precise=precise)
-                )
+    try:
+        with pdfplumber.open(io.BytesIO(content)) as pdf:
+            for page_index, page in enumerate(pdf.pages):
+                page_text = page_texts[page_index] if page_index < len(page_texts) else ""
+                page_start = page_spans[page_index][0] if page_index < len(page_spans) else 0
+                for raw_table in page.extract_tables():
+                    rows = [
+                        tuple(" ".join((cell or "").split()) for cell in row)
+                        for row in raw_table
+                    ]
+                    rows = [row for row in rows if any(row)]
+                    if not rows:
+                        continue
+                    located = _locate_table(page_text, rows)
+                    if located is None:
+                        logger.warning(
+                            "dropping a table on page %d: its cells were not found "
+                            "in the extracted page text",
+                            page_index + 1,
+                        )
+                        continue
+                    begin, end = located
+                    tables.append(
+                        _RawTable(
+                            header=rows[0],
+                            rows=tuple(rows[1:]),
+                            span=OffsetSpan(page_start + begin, page_start + end),
+                        )
+                    )
+    except Exception as error:
+        raise ValueError(f"could not extract tables from the PDF: {error}") from error
     return tables
 
 
@@ -301,20 +327,6 @@ def _build_sections(
             index += 1
             continue
 
-        if _looks_like_equation(stripped):
-            flush_paragraph()
-            text, span = _line_span(line, line_start)
-            builder.equations.append(
-                Equation(
-                    index=len(builder.equations),
-                    text=text,
-                    offset=span,
-                    digest=text_digest(text),
-                )
-            )
-            index += 1
-            continue
-
         if _REFERENCES_HEADING_RE.search(builder.heading.text.casefold()):
             flush_paragraph()
             text, span = _line_span(line, line_start)
@@ -323,6 +335,20 @@ def _build_sections(
                 Reference(
                     index=len(builder.references),
                     label=label_match.group(1) if label_match else "",
+                    text=text,
+                    offset=span,
+                    digest=text_digest(text),
+                )
+            )
+            index += 1
+            continue
+
+        if _looks_like_equation(stripped):
+            flush_paragraph()
+            text, span = _line_span(line, line_start)
+            builder.equations.append(
+                Equation(
+                    index=len(builder.equations),
                     text=text,
                     offset=span,
                     digest=text_digest(text),
@@ -367,8 +393,7 @@ class PdfTextParser:
         page_texts = [page.extract_text() or "" for page in reader.pages]
         retained, page_spans = _join_pages(page_texts)
         raw_tables = _extract_tables(content, page_texts, page_spans)
-        precise_spans = [table.span for table in raw_tables if table.precise]
-        sections = _build_sections(retained, precise_spans)
+        sections = _build_sections(retained, [table.span for table in raw_tables])
         sections = _attach_tables(sections, raw_tables, retained)
 
         return ParsedDocument(

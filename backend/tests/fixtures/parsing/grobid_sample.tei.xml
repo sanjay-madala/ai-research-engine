@@ -1,50 +1,84 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<TEI xmlns="http://www.tei-c.org/ns/1.0">
+<!--
+  TEI shaped after GROBID's documented processFulltextDocument output
+  (teiHeader, num/head structure, <ref type="bibr">, <figure type="table">,
+  role="head" rows, raw_reference notes). Assembled offline: GROBID is not
+  available in this environment, so this is not a live recording, and every
+  entity below is synthetic.
+-->
+<TEI xmlns="http://www.tei-c.org/ns/1.0" xml:id="tei-fixture-0001" xml:lang="en">
   <teiHeader>
     <fileDesc>
       <titleStmt>
-        <title>Gated Encoders Revisited</title>
+        <title type="main">Gated Encoders Revisited</title>
       </titleStmt>
       <publicationStmt>
-        <p>Recorded GROBID fixture for the parsing tests.</p>
+        <publisher>Synthetic fixture</publisher>
+        <availability status="free">
+          <licence>Test fixture only.</licence>
+        </availability>
       </publicationStmt>
       <sourceDesc>
-        <p>Synthetic fixture document; no real author or venue.</p>
+        <biblStruct>
+          <analytic>
+            <title level="a" type="main">Gated Encoders Revisited</title>
+          </analytic>
+          <monogr>
+            <imprint>
+              <date type="published" when="2026">2026</date>
+            </imprint>
+          </monogr>
+        </biblStruct>
       </sourceDesc>
     </fileDesc>
+    <profileDesc>
+      <abstract>
+        <div>
+          <head>Abstract</head>
+          <p>We revisit gated encoders on a synthetic benchmark.</p>
+        </div>
+      </abstract>
+    </profileDesc>
   </teiHeader>
-  <text>
+  <text xml:id="text-0001">
     <body>
       <div>
-        <head>1 Introduction</head>
-        <p>We revisit gated encoders. Previous work <ref target="#b0">[1]</ref> studied them.</p>
+        <head><num>1</num> Introduction</head>
+        <p>We revisit gated encoders. Previous work <ref type="bibr" target="#b0">[1]</ref> studied them.</p>
       </div>
       <div>
-        <head>2 Method</head>
+        <head><num>2</num> Method</head>
         <p>The gate selects tokens before encoding.</p>
-        <formula>g(x) = sigmoid(W x + b)</formula>
+        <formula coords="1,2,3,4">g(x) = sigmoid(W x + b)</formula>
         <div>
-          <head>2.1 Gate design</head>
+          <head><num>2.1</num> Gate design</head>
           <p>We use a single linear gate.</p>
         </div>
       </div>
       <div>
-        <head>3 Results</head>
-        <p>The gated model wins on every dataset we tried.</p>
-        <table>
-          <row role="head">
-            <cell>Dataset</cell>
-            <cell>Accuracy</cell>
-          </row>
-          <row>
-            <cell>ImageNet</cell>
-            <cell>81.2</cell>
-          </row>
-          <row>
-            <cell>CIFAR-10</cell>
-            <cell>92.4</cell>
-          </row>
-        </table>
+        <head><num>3</num> Results</head>
+        <p>The gated model wins on every dataset we tried, <formula>loss = -log p(y | x)</formula> notwithstanding.</p>
+        <figure type="table">
+          <head>Table 1</head>
+          <figDesc>Accuracy of the gated model.</figDesc>
+          <table>
+            <row role="head">
+              <cell role="data">Dataset</cell>
+              <cell role="data">Accuracy</cell>
+            </row>
+            <row>
+              <cell role="data">ImageNet</cell>
+              <cell role="data">81.2</cell>
+            </row>
+            <row>
+              <cell role="data">CIFAR-10</cell>
+              <cell role="data">92.4</cell>
+            </row>
+          </table>
+        </figure>
+        <note type="footnote" n="1">
+          <p>Numbers are synthetic.</p>
+        </note>
       </div>
       <div type="annex">
         <head>Appendix A: Extra results</head>
@@ -57,29 +91,37 @@
         <listBibl>
           <biblStruct xml:id="b0">
             <analytic>
-              <title>A paper</title>
+              <title level="a">A paper</title>
               <author>
-                <persName>Doe, J.</persName>
+                <persName>
+                  <forename>Jane</forename>
+                  <surname>Doe</surname>
+                </persName>
               </author>
             </analytic>
             <monogr>
               <imprint>
-                <date when="2020">2020</date>
+                <date type="published" when="2020">2020</date>
               </imprint>
             </monogr>
+            <note type="raw_reference">Doe, J. A paper. 2020.</note>
           </biblStruct>
           <biblStruct xml:id="b1">
             <analytic>
-              <title>Another paper</title>
+              <title level="a">Another paper</title>
               <author>
-                <persName>Roe, R.</persName>
+                <persName>
+                  <forename>Richard</forename>
+                  <surname>Roe</surname>
+                </persName>
               </author>
             </analytic>
             <monogr>
               <imprint>
-                <date when="2021">2021</date>
+                <date type="published" when="2021">2021</date>
               </imprint>
             </monogr>
+            <note type="raw_reference">Roe, R. Another paper. 2021.</note>
           </biblStruct>
         </listBibl>
       </div>

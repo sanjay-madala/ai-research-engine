@@ -128,9 +128,11 @@ def parse_tei(version_id: str, tei_xml: str) -> ParsedDocument:
     builder = _TextBuilder()
     drafts: list[_SectionDraft] = []
     body = root.find(f"{_q('text')}/{_q('body')}")
+    back = root.find(f"{_q('text')}/{_q('back')}")
+    if body is None and back is None:
+        raise ValueError("GROBID returned TEI without a body or back matter")
     if body is not None:
         _walk(body, builder, drafts, depth=1, appendix=False, current=None)
-    back = root.find(f"{_q('text')}/{_q('back')}")
     if back is not None:
         _walk(back, builder, drafts, depth=1, appendix=False, current=None)
 
@@ -160,7 +162,9 @@ def _empty_section() -> Section:
     )
 
 
-_DIRECT_CONTENT_TAGS = frozenset({_q("p"), _q("formula"), _q("table"), _q("listBibl")})
+_DIRECT_CONTENT_TAGS = frozenset(
+    {_q("p"), _q("formula"), _q("table"), _q("listBibl"), _q("figure")}
+)
 
 
 def _walk(
@@ -200,8 +204,12 @@ def _walk(
             _add_equation(builder, current, child)
         elif current is not None and child.tag == _q("table"):
             _add_table(builder, current, child)
+        elif current is not None and child.tag == _q("figure"):
+            _add_figure(builder, current, child)
         elif current is not None and child.tag == _q("listBibl"):
             _add_references(builder, current, child)
+        elif child.tag == _q("note"):
+            _walk(child, builder, drafts, depth, appendix, current)
 
 
 def _add_paragraph(builder: _TextBuilder, draft: _SectionDraft, element: ET.Element) -> None:
@@ -234,7 +242,29 @@ def _add_equation(builder: _TextBuilder, draft: _SectionDraft, element: ET.Eleme
     )
 
 
-def _add_table(builder: _TextBuilder, draft: _SectionDraft, element: ET.Element) -> None:
+def _add_figure(builder: _TextBuilder, draft: _SectionDraft, element: ET.Element) -> None:
+    """GROBID wraps tables in ``<figure type="table">`` with a caption."""
+    table = element.find(_q("table"))
+    if table is None:
+        table = element.find(f".//{_q('table')}")
+    if table is None:
+        return
+    captions: list[str] = []
+    head = element.find(_q("head"))
+    if head is not None:
+        captions.append(_normalize(head))
+    fig_desc = element.find(_q("figDesc"))
+    if fig_desc is not None:
+        captions.append(_normalize(fig_desc))
+    _add_table(builder, draft, table, captions)
+
+
+def _add_table(
+    builder: _TextBuilder,
+    draft: _SectionDraft,
+    element: ET.Element,
+    captions: list[str] | None = None,
+) -> None:
     header: tuple[str, ...] | None = None
     rows: list[tuple[str, ...]] = []
     for row in element.findall(_q("row")):
@@ -247,7 +277,10 @@ def _add_table(builder: _TextBuilder, draft: _SectionDraft, element: ET.Element)
         if not rows:
             return
         header, rows = rows[0], rows[1:]
-    canonical = "\n".join(" | ".join(row) for row in (header, *rows))
+    caption_lines = [caption for caption in captions or [] if caption]
+    canonical = "\n".join(
+        [*caption_lines, *(" | ".join(row) for row in (header, *rows))]
+    )
     span = builder.add(canonical)
     draft.tables.append(
         Table(
