@@ -21,6 +21,13 @@ class Forbidden(DomainError):
     status_code = 403
 
 
+class NotFound(DomainError):
+    status_code = 404
+
+    def __init__(self, entity: str, entity_id: object) -> None:
+        super().__init__("not_found", f"{entity} {entity_id} does not exist")
+
+
 class Conflict(DomainError):
     status_code = 409
 
