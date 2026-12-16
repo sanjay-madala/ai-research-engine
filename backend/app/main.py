@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse
 from app.api.router import api_router
 from app.domain.errors import DomainError
 from app.domain.types import ErrorEnvelope
+from app.runtime import lifespan
 
 
 def _trace_id(request: Request) -> str | None:
@@ -16,7 +17,7 @@ def _trace_id(request: Request) -> str | None:
 
 
 def create_app() -> FastAPI:
-    app = FastAPI(title="SecondLook", version="0.1.0")
+    app = FastAPI(title="SecondLook", version="0.1.0", lifespan=lifespan)
 
     @app.middleware("http")
     async def trace_middleware(request: Request, call_next):  # type: ignore[no-untyped-def]
