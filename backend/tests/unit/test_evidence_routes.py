@@ -12,11 +12,14 @@ from app.domain.types import (
     Claim,
     ClaimType,
     Criticism,
+    DecisionCategory,
+    DecisionLabelSource,
     EvidenceSpan,
     ObjectionCode,
     Provenance,
     Relation,
     RelationPredicate,
+    Submission,
     Version,
     Work,
 )
@@ -89,7 +92,10 @@ def _span(project_id: uuid.UUID, version_id: uuid.UUID, locator: str) -> Evidenc
 
 
 def _criticism(
-    project_id: uuid.UUID, claim_id: uuid.UUID, evidence_ids: tuple[uuid.UUID, ...] = ()
+    project_id: uuid.UUID,
+    claim_id: uuid.UUID,
+    evidence_ids: tuple[uuid.UUID, ...] = (),
+    response_ids: tuple[uuid.UUID, ...] = (),
 ) -> Criticism:
     return Criticism(
         project_id=project_id,
@@ -102,7 +108,46 @@ def _criticism(
         severity=2,
         agreement=1,
         confidence=2,
+        response_ids=response_ids,
         evidence_ids=evidence_ids,
+    )
+
+
+def _author_reply(
+    project_id: uuid.UUID, claim_ids: tuple[uuid.UUID, ...] = ()
+) -> Criticism:
+    return Criticism(
+        project_id=project_id,
+        actor="author",
+        provenance=PROVENANCE,
+        source_note="reply-1",
+        speaker_type="author",
+        claim_ids=claim_ids,
+        taxonomy=(),
+        severity=0,
+        agreement=0,
+        confidence=1,
+    )
+
+
+def _submission(
+    project_id: uuid.UUID,
+    version_id: uuid.UUID,
+    *,
+    original_decision: str = "Reject: lacks novelty (Poster)",
+    available: bool = True,
+) -> Submission:
+    return Submission(
+        project_id=project_id,
+        actor="curator",
+        provenance=PROVENANCE,
+        version_id=version_id,
+        venue="ICLR 2026",
+        year=2026,
+        original_decision=original_decision,
+        normalized_decision=DecisionCategory.PEER_REVIEWED_REJECTION,
+        label_source=DecisionLabelSource.VENUE_VERIFIED,
+        decision_available=available,
     )
 
 
@@ -471,3 +516,154 @@ async def test_replay_with_a_different_revision_header_conflicts(
     )
     assert second.status_code == 409
     assert second.json()["code"] == "idempotency_conflict"
+
+
+async def test_claim_evidence_returns_the_official_decision_verbatim(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    version = await memory_store.versions.create(_version(project_id, work.id))
+    claim = await memory_store.claims.create(_claim(project_id, version.id, "Gating helps."))
+    await memory_store.submissions.create(
+        _submission(project_id, version.id, original_decision="Reject: lacks novelty (Poster)")
+    )
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{claim.id}/evidence",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    assert response.json()["official_decision"] == "Reject: lacks novelty (Poster)"
+
+
+async def test_official_decision_is_null_without_an_available_decision(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    version = await memory_store.versions.create(_version(project_id, work.id))
+    claim = await memory_store.claims.create(_claim(project_id, version.id, "Gating helps."))
+    await memory_store.submissions.create(
+        _submission(project_id, version.id, original_decision="Withdrawn", available=False)
+    )
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{claim.id}/evidence",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    assert response.json()["official_decision"] is None
+
+
+async def test_author_replies_are_returned_separately_from_objections(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    version = await memory_store.versions.create(_version(project_id, work.id))
+    claim = await memory_store.claims.create(_claim(project_id, version.id, "Gating helps."))
+    reply = await memory_store.criticisms.create(_author_reply(project_id))
+    objection = await memory_store.criticisms.create(
+        _criticism(project_id, claim.id, response_ids=(reply.id,))
+    )
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{claim.id}/evidence",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    body = response.json()
+    assert [crit["id"] for crit in body["objections"]] == [str(objection.id)]
+    assert [crit["id"] for crit in body["replies"]] == [str(reply.id)]
+    assert all(crit["speaker_type"] == "author" for crit in body["replies"])
+
+
+async def test_version_differences_classify_each_related_version(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    first = await memory_store.versions.create(
+        _version(project_id, work.id, "v1", datetime(2026, 1, 1, tzinfo=UTC))
+    )
+    second = await memory_store.versions.create(
+        _version(project_id, work.id, "v2", datetime(2026, 2, 1, tzinfo=UTC))
+    )
+    claim = await memory_store.claims.create(
+        _claim(project_id, first.id, "Accuracy improves by 2 pp on ImageNet.")
+    )
+    await memory_store.claims.create(
+        _claim(project_id, second.id, "Accuracy improves by 3 pp on ImageNet.")
+    )
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{claim.id}/evidence",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    differences = response.json()["version_differences"]
+    assert len(differences) == 1
+    assert differences[0]["version_id"] == str(second.id)
+    assert differences[0]["status"] == "corrected"
+    assert "numbers: 2 -> 3" in differences[0]["summary"]
+
+
+async def test_claim_dropped_from_a_later_version_is_absent_but_open(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    first = await memory_store.versions.create(
+        _version(project_id, work.id, "v1", datetime(2026, 1, 1, tzinfo=UTC))
+    )
+    second = await memory_store.versions.create(
+        _version(project_id, work.id, "v2", datetime(2026, 2, 1, tzinfo=UTC))
+    )
+    claim = await memory_store.claims.create(
+        _claim(project_id, first.id, "Ablation shows the gate matters.")
+    )
+    await memory_store.claims.create(
+        _claim(project_id, second.id, "Ocean circulation models differ in their boundary conditions.")
+    )
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{claim.id}/evidence",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    difference = response.json()["version_differences"][0]
+    assert difference["version_id"] == str(second.id)
+    assert difference["status"] == "absent"
+    assert "remains open" in difference["summary"]
+
+
+async def test_version_differences_is_empty_for_a_single_version(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    version = await memory_store.versions.create(_version(project_id, work.id))
+    claim = await memory_store.claims.create(_claim(project_id, version.id, "Gating helps."))
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{claim.id}/evidence",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    assert response.json()["version_differences"] == []
+
+
+async def test_one_version_difference_per_related_version(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    first = await memory_store.versions.create(
+        _version(project_id, work.id, "v1", datetime(2026, 1, 1, tzinfo=UTC))
+    )
+    second = await memory_store.versions.create(
+        _version(project_id, work.id, "v2", datetime(2026, 2, 1, tzinfo=UTC))
+    )
+    third = await memory_store.versions.create(
+        _version(project_id, work.id, "v3", datetime(2026, 3, 1, tzinfo=UTC))
+    )
+    await memory_store.claims.create(
+        _claim(project_id, first.id, "Accuracy improves by 2 pp on ImageNet.")
+    )
+    claim = await memory_store.claims.create(
+        _claim(project_id, second.id, "Accuracy improves by 3 pp on ImageNet.")
+    )
+    await memory_store.claims.create(
+        _claim(project_id, third.id, "Accuracy improves by 4 pp on ImageNet.")
+    )
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{claim.id}/evidence",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    differences = response.json()["version_differences"]
+    assert [difference["version_id"] for difference in differences] == [str(first.id), str(third.id)]
+    assert all(difference["status"] == "corrected" for difference in differences)
+    assert differences[0]["summary"].startswith("v1 -> v2")
+    assert differences[1]["summary"].startswith("v2 -> v3")

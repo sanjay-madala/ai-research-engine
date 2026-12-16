@@ -6,6 +6,9 @@ Registration (orchestrator adds one line to ``app/api/router.py``)::
     api_router.include_router(evidence_routes.router)
 
 Paths are project-scoped under ``/v1/projects/{project_id}`` (API contract).
+Claim evidence returns the claim's spans, objections, the official venue
+decision verbatim (never normalized), author replies kept apart from reviewer
+objections, and one claim-level difference per related version (R12).
 Adjudication records the verdict, reason and evidence, appends an audit event
 and returns the dependants made stale by the verdict. It is role-checked and
 idempotent per ``Idempotency-Key``.
@@ -35,15 +38,19 @@ from app.api.deps import (
 from app.domain.errors import Conflict, DomainError, InvalidScientificInput, RevisionConflict
 from app.domain.types import (
     AuditEvent,
+    Claim,
     MutableRecord,
     Provenance,
     Relation,
     RelationPredicate,
     RelationStatus,
     Role,
+    Version,
+    VersionClaimStatus,
+    VersionDifference,
     utc_now,
 )
-from app.lineage.classify import ClaimView, compare_versions
+from app.lineage.classify import ClaimDifference, ClaimView, compare_versions
 from app.lineage.dependencies import propagate_correction
 from app.shared.idempotency import IdempotencyRecord
 from app.store.base import Repository, Store
@@ -145,11 +152,22 @@ async def claim_evidence(
 ) -> dict[str, Any]:
     claim = await _get_or_404(store.claims, project_id, claim_id, "claim")
     spans = {span.id: span for span in await _list_all(store.evidence_spans, project_id)}
+    criticisms = await _list_all(store.criticisms, project_id)
     objections = [
         criticism
-        for criticism in await _list_all(store.criticisms, project_id)
-        if claim_id in criticism.claim_ids
+        for criticism in criticisms
+        if claim_id in criticism.claim_ids and criticism.speaker_type != "author"
     ]
+    reply_ids = {reply_id for objection in objections for reply_id in objection.response_ids}
+    replies = sorted(
+        (
+            criticism
+            for criticism in criticisms
+            if criticism.speaker_type == "author"
+            and (criticism.id in reply_ids or claim_id in criticism.claim_ids)
+        ),
+        key=lambda criticism: (criticism.created_at, str(criticism.id)),
+    )
     supporting = [spans[span_id] for span_id in claim.evidence_ids if span_id in spans]
     opposing_ids = {span_id for criticism in objections for span_id in criticism.evidence_ids}
     for relation in await _list_all(store.relations, project_id):
@@ -161,7 +179,103 @@ async def claim_evidence(
         "supporting": supporting,
         "opposing": opposing,
         "objections": objections,
+        "official_decision": await _official_decision(store, project_id, claim.version_id),
+        "replies": replies,
+        "version_differences": await _version_differences(store, project_id, claim),
     }
+
+
+async def _official_decision(
+    store: Store, project_id: uuid.UUID, version_id: uuid.UUID
+) -> str | None:
+    submissions = sorted(
+        (
+            submission
+            for submission in await _list_all(store.submissions, project_id)
+            if submission.version_id == version_id
+        ),
+        key=lambda submission: (submission.created_at, str(submission.id)),
+    )
+    for submission in submissions:
+        if submission.decision_available and submission.original_decision:
+            return submission.original_decision
+    return None
+
+
+def _version_label(version: Version) -> str:
+    return version.source_revision or str(version.id)[:8]
+
+
+def _summarize_difference(difference: ClaimDifference, earlier: str, later: str) -> str:
+    summary = f"{earlier} -> {later}: {difference.status.value}"
+    if difference.remains_open:
+        summary += " (remains open)"
+    fields = "; ".join(
+        f"{field.field}: {field.earlier or '∅'} -> {field.later or '∅'}"
+        for field in difference.field_differences
+    )
+    if fields:
+        summary += f"; {fields}"
+    return summary
+
+
+async def _version_differences(
+    store: Store, project_id: uuid.UUID, claim: Claim
+) -> list[VersionDifference]:
+    claim_version = await store.versions.get(project_id, claim.version_id)
+    if claim_version is None:
+        return []
+    versions = sorted(
+        (
+            version
+            for version in await _list_all(store.versions, project_id)
+            if version.work_id == claim_version.work_id
+        ),
+        key=_version_order,
+    )
+    position = {version.id: index for index, version in enumerate(versions)}
+    if claim_version.id not in position:
+        return []
+    all_claims = await _list_all(store.claims, project_id)
+    claims_by_version: dict[uuid.UUID, list[ClaimView]] = {
+        version.id: [
+            ClaimView.from_claim(stored) for stored in all_claims if stored.version_id == version.id
+        ]
+        for version in versions
+    }
+    own = ClaimView.from_claim(claim)
+    differences: list[VersionDifference] = []
+    for version in versions:
+        if version.id == claim.version_id:
+            continue
+        if position[version.id] > position[claim.version_id]:
+            earlier_label, later_label = _version_label(claim_version), _version_label(version)
+            report = compare_versions([own], claims_by_version[version.id])
+            difference: ClaimDifference | None = report.differences[0]
+        else:
+            earlier_label, later_label = _version_label(version), _version_label(claim_version)
+            report = compare_versions(claims_by_version[version.id], [own])
+            difference = next(
+                (candidate for candidate in report.differences if candidate.later_claim_id == claim.id),
+                None,
+            )
+        if difference is None:
+            differences.append(
+                VersionDifference(
+                    version_id=version.id,
+                    status=VersionClaimStatus.ABSENT,
+                    summary=f"the claim is not present in {earlier_label}",
+                )
+            )
+            continue
+        differences.append(
+            VersionDifference(
+                version_id=version.id,
+                status=difference.status,
+                summary=_summarize_difference(difference, earlier_label, later_label),
+            )
+        )
+    return differences
 
 
 def _staleness_seeds(relation: Relation) -> set[uuid.UUID]:
