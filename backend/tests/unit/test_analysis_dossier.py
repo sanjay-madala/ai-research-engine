@@ -6,7 +6,14 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from app.analysis.base import AnalysisReport
-from app.analysis.dossier import export_report
+from app.analysis.dossier import (
+    ObjectionDetail,
+    PaperDossier,
+    abstract_excerpt,
+    enrich_dossiers,
+    export_report,
+    render_dossier,
+)
 from app.analysis.report import build_report
 from app.domain.types import (
     Claim,
@@ -43,6 +50,8 @@ async def _seed_paper(
     forum: str = "paper-01",
     year: int = 2024,
     title: str = "A Paper About Memory",
+    aliases: tuple[str, ...] = (),
+    decision: str = "Reject",
 ) -> tuple[Work, Version, Submission]:
     work = await store.works.create(
         Work(
@@ -51,6 +60,7 @@ async def _seed_paper(
             provenance=PROVENANCE,
             canonical_id=forum,
             topic=title,
+            aliases=aliases,
         )
     )
     version = await store.versions.create(
@@ -74,7 +84,7 @@ async def _seed_paper(
             venue="ICLR",
             year=year,
             forum=forum,
-            original_decision="Reject",
+            original_decision=decision,
             normalized_decision=DecisionCategory.PEER_REVIEWED_REJECTION,
             label_source=DecisionLabelSource.DATASET_REPORTED,
         )
@@ -82,7 +92,13 @@ async def _seed_paper(
     return work, version, submission
 
 
-async def _seed_claim(store: InMemoryStore, project_id: uuid.UUID, version: Version) -> Claim:
+async def _seed_claim(
+    store: InMemoryStore,
+    project_id: uuid.UUID,
+    version: Version,
+    *,
+    text: str = "Agent memory improves long-horizon accuracy.",
+) -> Claim:
     return await store.claims.create(
         Claim(
             project_id=project_id,
@@ -90,7 +106,7 @@ async def _seed_claim(store: InMemoryStore, project_id: uuid.UUID, version: Vers
             provenance=PROVENANCE,
             version_id=version.id,
             claim_type=ClaimType.OBSERVATION,
-            text="Agent memory improves long-horizon accuracy.",
+            text=text,
         )
     )
 
@@ -103,9 +119,10 @@ async def _seed_span(
     text: str,
     digest_text: str | None = None,
     locator: str = "review-1/weaknesses",
+    document: str = REVIEW_TEXT,
 ) -> EvidenceSpan:
-    ref = await store.artifacts.put(REVIEW_TEXT.encode(), "text/plain")
-    start = REVIEW_TEXT.index(text)
+    ref = await store.artifacts.put(document.encode(), "text/plain")
+    start = document.index(text)
     return await store.evidence_spans.create(
         EvidenceSpan(
             project_id=project_id,
@@ -134,6 +151,7 @@ async def _seed_criticism(
     confidence: int = 2,
     status: ObjectionState = ObjectionState.UNRESOLVED,
     source_note: str = "review-1#issue-1",
+    speaker: str = "reviewer",
 ) -> Criticism:
     return await store.criticisms.create(
         Criticism(
@@ -141,7 +159,7 @@ async def _seed_criticism(
             actor=ACTOR,
             provenance=PROVENANCE,
             source_note=source_note,
-            speaker_type="reviewer",
+            speaker_type=speaker,
             claim_ids=claim_ids,
             taxonomy=taxonomy,
             severity=severity,
@@ -175,6 +193,265 @@ async def _seed_corpus(store: InMemoryStore, project_id: uuid.UUID) -> None:
         status=ObjectionState.ADDRESSED,
         source_note="review-1#issue-2",
     )
+
+
+FORUM = "2L1OxhQCwS"
+ABSTRACT = (
+    "Agent memory improves long-horizon accuracy by 3.1 points.\n"
+    "The gain survives a length-matched control."
+)
+META_REVIEW = "The baseline is untuned and the error bars are missing."
+META_DOCUMENT = f"## meta-review\n\n{META_REVIEW}\n"
+DEFAULT_WORK_ID = uuid.UUID("00000000-0000-4000-8000-000000000001")
+
+
+def _claim(text: str) -> Claim:
+    return Claim(
+        project_id=uuid.UUID(int=0),
+        actor=ACTOR,
+        provenance=PROVENANCE,
+        version_id=uuid.UUID(int=1),
+        claim_type=ClaimType.OBSERVATION,
+        text=text,
+    )
+
+
+def _objection(
+    source_note: str,
+    *,
+    weight: float = 2.0,
+    severity: int = 2,
+    codes: tuple[str, ...] = ("BASE",),
+    excerpt: str | None = None,
+) -> ObjectionDetail:
+    return ObjectionDetail(
+        criticism_id=uuid.uuid5(uuid.NAMESPACE_URL, source_note),
+        codes=codes,
+        status="unresolved",
+        severity=severity,
+        agreement=2,
+        confidence=2,
+        weight=weight,
+        source_note=source_note,
+        excerpt=excerpt,
+    )
+
+
+def _paper(
+    objections: tuple[ObjectionDetail, ...] = (),
+    *,
+    work_id: uuid.UUID = DEFAULT_WORK_ID,
+    abstract: str | None = None,
+    decision: str | None = None,
+    meta_review: str | None = None,
+    arxiv_id: str | None = None,
+    code_url: str | None = None,
+) -> PaperDossier:
+    return PaperDossier(
+        rank=1,
+        work_id=work_id,
+        forum=FORUM,
+        title="A Paper About Memory",
+        year=2025,
+        venue="ICLR",
+        weight=sum(objection.weight for objection in objections),
+        unresolved=len(objections),
+        objections=objections,
+        abstract=abstract,
+        decision=decision,
+        meta_review=meta_review,
+        arxiv_id=arxiv_id,
+        code_url=code_url,
+    )
+
+
+def test_dossier_renders_abstract_decision_meta_review_and_links() -> None:
+    dossier = _paper(
+        (_objection("review-1#issue-1"),),
+        abstract=ABSTRACT,
+        decision="Reject (poster)",
+        meta_review=META_REVIEW,
+        arxiv_id="2501.01234",
+        code_url="https://github.com/example/agent-memory",
+    )
+
+    text = render_dossier(dossier)
+
+    assert f"- openreview: https://openreview.net/forum?id={FORUM}" in text
+    assert "- official decision: Reject (poster)" in text
+    assert "- arXiv: 2501.01234" in text
+    assert "- code: https://github.com/example/agent-memory" in text
+    assert "## Abstract" in text
+    for line in ABSTRACT.splitlines():
+        assert f"> {line}" in text
+    assert "## Meta-review" in text
+    assert f"> {META_REVIEW}" in text
+
+
+def test_dossier_omits_sections_without_data() -> None:
+    text = render_dossier(_paper())
+
+    assert "## Abstract" not in text
+    assert "## Meta-review" not in text
+    assert "official decision" not in text
+    assert "arXiv" not in text
+    assert "- code:" not in text
+    assert "reviewer ratings" not in text
+    assert "N/A" not in text
+    assert "unavailable" not in text
+
+
+def test_dossier_shows_the_three_strongest_objections_in_order() -> None:
+    objections = (
+        _objection("o-1", weight=1.0),
+        _objection("o-2", weight=4.0),
+        _objection("o-3", weight=2.33),
+        _objection("o-4", weight=3.0),
+        _objection("o-5", weight=3.67),
+    )
+
+    text = render_dossier(_paper(objections))
+
+    positions = [text.index(f"source note: {note}") for note in ("o-2", "o-5", "o-4")]
+    assert positions == sorted(positions)
+    assert "source note: o-1" not in text
+    assert "source note: o-3" not in text
+    assert "3 strongest of 5" in text
+
+
+def test_dossier_objection_order_does_not_depend_on_input_order() -> None:
+    first = _objection("o-a", weight=3.0, codes=("STAT",))
+    second = _objection("o-b", weight=3.0, codes=("BASE",))
+
+    forward = render_dossier(_paper((first, second)))
+    backward = render_dossier(_paper((second, first)))
+
+    assert forward == backward
+    assert forward.index("source note: o-b") < forward.index("source note: o-a")
+
+
+def test_dossier_reports_severity_stats() -> None:
+    objections = (
+        _objection("o-1", severity=4),
+        _objection("o-2", severity=1),
+        _objection("o-3", severity=3),
+    )
+
+    text = render_dossier(_paper(objections))
+
+    assert "- reviewer ratings: 3 (min 1, mean 2.67, max 4)" in text
+
+
+def test_dossier_output_is_deterministic() -> None:
+    dossier = _paper(
+        (_objection("o-1", weight=2.0), _objection("o-2", weight=3.0)),
+        abstract=ABSTRACT,
+        decision="Reject",
+        meta_review=META_REVIEW,
+        code_url="https://github.com/example/agent-memory",
+    )
+
+    assert render_dossier(dossier) == render_dossier(dossier)
+
+
+def test_abstract_excerpt_cuts_at_a_sentence_boundary() -> None:
+    claims = [_claim("First sentence here."), _claim("Second sentence that is long.")]
+
+    excerpt = abstract_excerpt(claims, limit=25)
+
+    assert excerpt == "First sentence here."
+
+
+async def test_enrichment_reads_abstract_decision_meta_review_and_aliases(
+    memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    store = memory_store
+    work, version, _ = await _seed_paper(
+        store,
+        project_id,
+        forum=FORUM,
+        aliases=("2501.01234", "https://github.com/example/agent-memory"),
+        decision="Reject (poster)",
+    )
+    await _seed_claim(store, project_id, version, text="Agent memory helps long-horizon tasks.")
+    await _seed_claim(
+        store, project_id, version, text="The gain survives a length-matched control."
+    )
+    span = await _seed_span(
+        store,
+        project_id,
+        version,
+        text=META_REVIEW,
+        locator="meta-review",
+        document=META_DOCUMENT,
+    )
+    await _seed_criticism(
+        store,
+        project_id,
+        claim_ids=(),
+        evidence_ids=(span.id,),
+        speaker="meta_review",
+        source_note=f"hf-seed:{FORUM}:meta-review",
+    )
+
+    enriched = await enrich_dossiers(store, project_id, (_paper(work_id=work.id),))
+
+    text = render_dossier(enriched[0])
+    assert "- official decision: Reject (poster)" in text
+    assert "- arXiv: 2501.01234" in text
+    assert "- code: https://github.com/example/agent-memory" in text
+    assert "## Abstract" in text
+    assert (
+        "> Agent memory helps long-horizon tasks. The gain survives a length-matched control."
+        in text
+    )
+    assert "## Meta-review" in text
+    assert f"> {META_REVIEW}" in text
+
+
+async def test_enrichment_omits_sections_when_store_data_is_absent(
+    memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    store = memory_store
+    work, version, _ = await _seed_paper(store, project_id, forum=FORUM, decision="")
+    span = await _seed_span(
+        store,
+        project_id,
+        version,
+        text=META_REVIEW,
+        digest_text="not the retained text",
+        locator="meta-review",
+        document=META_DOCUMENT,
+    )
+    await _seed_criticism(
+        store,
+        project_id,
+        claim_ids=(),
+        evidence_ids=(span.id,),
+        speaker="meta_review",
+    )
+
+    enriched = await enrich_dossiers(store, project_id, (_paper(work_id=work.id),))
+
+    text = render_dossier(enriched[0])
+    assert "## Abstract" not in text
+    assert "## Meta-review" not in text
+    assert "official decision" not in text
+    assert "arXiv" not in text
+    assert "- code:" not in text
+
+
+async def test_enrichment_is_deterministic(
+    memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    store = memory_store
+    work, version, _ = await _seed_paper(store, project_id, forum=FORUM, aliases=("2501.01234",))
+    await _seed_claim(store, project_id, version)
+
+    first = await enrich_dossiers(store, project_id, (_paper(work_id=work.id),))
+    second = await enrich_dossiers(store, project_id, (_paper(work_id=work.id),))
+
+    assert first == second
 
 
 async def test_export_writes_report_index_and_one_dossier_per_top_paper(
