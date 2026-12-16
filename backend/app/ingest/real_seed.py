@@ -1,0 +1,768 @@
+"""Real Hugging Face seed importer (spec sections 4.1 IN-01, 4.2 and 5.2; ruling R20).
+
+Reads the public seed files ``manifest.jsonl`` and ``dataset.jsonl`` from
+Vidushee/iclr-rejected-papers-with-code-1k, cross-checks the two files, and maps
+each verified row into the frozen record contracts:
+
+- one ``Work`` per forum (``canonical_id = forum``);
+- one ``Version`` (source ``hf_seed_real``, revision ``seed``, digest = sha256 of
+  the row's canonical JSON) and one ``Submission`` (ICLR, year, decision
+  verbatim, ``PEER_REVIEWED_REJECTION`` only when the status says rejected,
+  label source ``DATASET_REPORTED``);
+- the review text retained as a document artefact, with one ``EvidenceSpan``
+  per non-empty review field whose locator, offsets and text digest resolve
+  against that retained text;
+- one ``Criticism`` per review (speaker type ``reviewer``) and one for a
+  non-empty meta-review (speaker type ``meta_review``). The importer never
+  marks anything resolved: a review that raises concerns is ``UNRESOLVED``.
+- the abstract retained as its own artefact; claim extraction runs over it with
+  the deterministic rules extractor (no network model is involved).
+
+Numeric mapping for reviewer criticisms (documented, missing value -> 0):
+
+- severity from the rating: ``<=2 -> 4``, ``<=4 -> 3``, ``<=6 -> 2``,
+  ``<=8 -> 1``, ``>=9 -> 0``;
+- confidence from the confidence score: ``1..5 -> 0..4`` (``score - 1``);
+- agreement from the spread of the paper's ratings: ``4 - spread // 2``,
+  clamped to ``0..4``; a single rating is 4, a missing rating is 0.
+
+Meta-reviews have no numeric fields, so they reuse the extract slice's text
+heuristics (severity/confidence) and are counted as one agreeing speaker.
+
+Every row is imported through the store's project-scoped ``run_once`` keyed by
+``real-seed:<forum>``, so a second import replays instead of duplicating
+records. Exclusions carry a reason and are counted in the JSON report.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import uuid
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from enum import StrEnum
+from functools import partial
+from pathlib import Path
+from typing import Any
+
+from pydantic import ValidationError
+
+from app.domain.seed import RealSeedRow, SeedReview
+from app.domain.types import (
+    Claim,
+    Criticism,
+    DecisionCategory,
+    DecisionLabelSource,
+    EvidenceSpan,
+    ObjectionCode,
+    ObjectionState,
+    Provenance,
+    SourceVersionState,
+    Submission,
+    Version,
+    Work,
+)
+from app.extract.claims import extract_claims, persist_claims
+from app.extract.criticisms import assess_confidence, assess_severity, link_claims
+from app.extract.parser import FixtureTextParser, text_digest
+from app.extract.taxonomy import rule_codes
+from app.shared.idempotency import IdempotencyRecord, canonical_request_digest
+from app.store.base import Store
+
+IMPORTER_VERSION = "real-seed/1.0"
+SOURCE_NAME = "hf_seed_real"
+SOURCE_REVISION = "seed"
+VENUE = "ICLR"
+ACTOR = "seed-importer"
+KNOWN_YEARS = frozenset(range(2018, 2027))
+TEXT_FIELDS: tuple[str, ...] = ("summary", "strengths", "weaknesses", "questions", "review_text")
+
+_RECORD_COUNTERS: tuple[str, ...] = (
+    "works",
+    "versions",
+    "submissions",
+    "evidence_spans",
+    "claims",
+    "criticisms",
+)
+
+_REQUIRED_TOP_LEVEL_TEXT: tuple[str, ...] = (
+    "title",
+    "status",
+    "abstract",
+    "decision",
+    "meta_review",
+)
+_OPTIONAL_TOP_LEVEL_TEXT: tuple[str, ...] = (
+    "arxiv_id",
+    "openreview_url",
+    "paper_pdf",
+    "paper_pdf_sha256",
+    "code_repository",
+    "code_url",
+    "code_commit",
+    "code_archive",
+    "code_archive_sha256",
+    "authors_source",
+)
+_REVIEW_STRING_FIELDS: tuple[str, ...] = tuple(
+    name for name in SeedReview.model_fields if name != "tcdate"
+)
+
+
+class SeedCorpusError(ValueError):
+    """The seed files themselves are unreadable or malformed."""
+
+
+class ExclusionReason(StrEnum):
+    MANIFEST_MISSING = "manifest_missing"
+    MANIFEST_MISMATCH = "manifest_mismatch"
+    DUPLICATE_FORUM = "duplicate_forum"
+    EMPTY_TITLE = "empty_title"
+    UNKNOWN_YEAR = "unknown_year"
+    INVALID_ROW = "invalid_row"
+    MISSING_REVIEW = "missing_review"
+    REVIEW_COUNT_MISMATCH = "review_count_mismatch"
+    HASH_MISMATCH = "hash_mismatch"
+
+
+class SpanResolutionError(ValueError):
+    """An evidence span does not resolve against its retained text."""
+
+
+def _file_digest(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _read_jsonl(path: Path) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for number, line in enumerate(path.read_text().split("\n"), start=1):
+        if not line.strip():
+            continue
+        try:
+            value = json.loads(line)
+        except json.JSONDecodeError as exc:
+            raise SeedCorpusError(f"{path.name}:{number}: invalid JSON: {exc}") from exc
+        if not isinstance(value, dict):
+            raise SeedCorpusError(f"{path.name}:{number}: row is not a JSON object")
+        rows.append(value)
+    return rows
+
+
+def _as_text(value: object) -> str | None:
+    """Normalize a seed field to the string type the frozen row model declares.
+
+    The upstream files store numbers as bare numbers in some years and as
+    "score: rationale" strings in others, signatures as lists and the review
+    container as a nested object. None of that changes the information, so it
+    is flattened here instead of requesting a contract change.
+    """
+    if value is None:
+        return None
+    if isinstance(value, str):
+        return value
+    if isinstance(value, Mapping):
+        return json.dumps(value, sort_keys=True)
+    if isinstance(value, (list, tuple)):
+        return ", ".join(str(item) for item in value)
+    return str(value)
+
+
+def _normalize_review(raw: Mapping[str, Any]) -> dict[str, Any]:
+    data = dict(raw)
+    for name in _REVIEW_STRING_FIELDS:
+        if name in data:
+            data[name] = _as_text(data[name])
+    return data
+
+
+def _normalize_row(raw: Mapping[str, Any]) -> dict[str, Any]:
+    data = dict(raw)
+    for name in _REQUIRED_TOP_LEVEL_TEXT:
+        data[name] = _as_text(raw.get(name)) or ""
+    for name in _OPTIONAL_TOP_LEVEL_TEXT:
+        if name in data:
+            data[name] = _as_text(data[name])
+    reviews = raw.get("reviews")
+    data["reviews"] = (
+        [_normalize_review(item) for item in reviews] if isinstance(reviews, list) else []
+    )
+    return data
+
+
+def _validation_detail(exc: ValidationError) -> str:
+    errors = exc.errors()
+    if not errors:
+        return str(exc)
+    first = errors[0]
+    return f"{'.'.join(str(part) for part in first.get('loc', ()))}: {first.get('msg', '')}"
+
+
+@dataclass(frozen=True)
+class CorpusEntry:
+    """One dataset row after the cross-file checks, imported or excluded."""
+
+    forum: str
+    position: int
+    raw: Mapping[str, Any] | None
+    row: RealSeedRow | None
+    manifest_row: RealSeedRow | None
+    exclusion: ExclusionReason | None = None
+    detail: str = ""
+
+    @property
+    def digest(self) -> str:
+        if self.raw is None:
+            raise SeedCorpusError(f"row {self.forum} has no dataset payload")
+        return canonical_request_digest(self.raw)
+
+
+class RealSeedCorpus:
+    """Reads and validates ``manifest.jsonl`` and ``dataset.jsonl`` from a seed directory.
+
+    The dataset file is the intake: every dataset row becomes exactly one
+    ``CorpusEntry``, either included or excluded with a reason. Manifest rows
+    are cross-checked by forum, title and year. Referenced PDF/code files are
+    optional: when the file exists on disk its recorded sha256 is verified
+    before use, a mismatch excludes the row (R20), and a file without a
+    recorded hash is never used.
+    """
+
+    def __init__(self, seed_dir: Path) -> None:
+        self._seed_dir = Path(seed_dir)
+
+    @property
+    def seed_dir(self) -> Path:
+        return self._seed_dir
+
+    @property
+    def manifest_digest(self) -> str:
+        return _file_digest(self._seed_dir / "manifest.jsonl")
+
+    @property
+    def dataset_digest(self) -> str:
+        return _file_digest(self._seed_dir / "dataset.jsonl")
+
+    def load(self) -> list[CorpusEntry]:
+        manifest_raw = _read_jsonl(self._seed_dir / "manifest.jsonl")
+        dataset_raw = _read_jsonl(self._seed_dir / "dataset.jsonl")
+
+        manifest_rows: dict[str, RealSeedRow] = {}
+        manifest_errors: dict[str, str] = {}
+        for raw in manifest_raw:
+            forum = str(raw.get("forum") or "")
+            try:
+                manifest_rows[forum] = RealSeedRow.model_validate(_normalize_row(raw))
+            except ValidationError as exc:
+                manifest_errors[forum] = _validation_detail(exc)
+
+        entries: list[CorpusEntry] = []
+        seen: set[str] = set()
+        for position, raw in enumerate(dataset_raw):
+            forum = str(raw.get("forum") or f"dataset-row-{position}")
+            entries.append(
+                self._entry(position, forum, raw, manifest_rows, manifest_errors, seen)
+            )
+        return entries
+
+    def _entry(
+        self,
+        position: int,
+        forum: str,
+        raw: Mapping[str, Any],
+        manifest_rows: Mapping[str, RealSeedRow],
+        manifest_errors: Mapping[str, str],
+        seen: set[str],
+    ) -> CorpusEntry:
+        def excluded(reason: ExclusionReason, detail: str = "") -> CorpusEntry:
+            return CorpusEntry(
+                forum=forum,
+                position=position,
+                raw=raw,
+                row=None,
+                manifest_row=manifest_rows.get(forum),
+                exclusion=reason,
+                detail=detail,
+            )
+
+        if forum in seen:
+            return excluded(ExclusionReason.DUPLICATE_FORUM, "forum already imported from an earlier row")
+        seen.add(forum)
+
+        if not str(raw.get("title") or "").strip():
+            return excluded(ExclusionReason.EMPTY_TITLE)
+        year = raw.get("year")
+        if not isinstance(year, int) or year not in KNOWN_YEARS:
+            return excluded(ExclusionReason.UNKNOWN_YEAR, f"year={year!r}")
+
+        try:
+            row = RealSeedRow.model_validate(_normalize_row(raw))
+        except ValidationError as exc:
+            return excluded(ExclusionReason.INVALID_ROW, _validation_detail(exc))
+
+        manifest_row = manifest_rows.get(forum)
+        if manifest_row is None:
+            if forum in manifest_errors:
+                return excluded(ExclusionReason.INVALID_ROW, f"manifest: {manifest_errors[forum]}")
+            return excluded(ExclusionReason.MANIFEST_MISSING)
+        if manifest_row.title != row.title or manifest_row.year != row.year:
+            return excluded(
+                ExclusionReason.MANIFEST_MISMATCH,
+                f"{forum}: manifest title/year {manifest_row.title!r}/{manifest_row.year} !="
+                f" dataset {row.title!r}/{row.year}",
+            )
+        if not row.reviews:
+            return excluded(ExclusionReason.MISSING_REVIEW)
+        if not row.review_count_matches:
+            return excluded(
+                ExclusionReason.REVIEW_COUNT_MISMATCH,
+                f"num_reviews={row.num_reviews} but {len(row.reviews)} review records",
+            )
+        hash_problem = self._hash_problem(row)
+        if hash_problem is not None:
+            return excluded(ExclusionReason.HASH_MISMATCH, hash_problem)
+        return CorpusEntry(
+            forum=forum,
+            position=position,
+            raw=raw,
+            row=row,
+            manifest_row=manifest_row,
+        )
+
+    def _hash_problem(self, row: RealSeedRow) -> str | None:
+        for relative, expected in (
+            (row.paper_pdf, row.paper_pdf_sha256),
+            (row.code_archive, row.code_archive_sha256),
+        ):
+            if not relative or not expected:
+                continue
+            path = self._seed_dir / relative
+            if not path.is_file():
+                continue
+            actual = _file_digest(path)
+            if actual != expected:
+                return f"{relative}: sha256 {actual} != recorded {expected}"
+        return None
+
+
+@dataclass(frozen=True)
+class RetainedBlock:
+    locator: str
+    text: str
+    start: int
+    end: int
+
+
+@dataclass(frozen=True)
+class RetainedDocument:
+    text: str
+    blocks: tuple[RetainedBlock, ...]
+
+
+def _render_review_document(row: RealSeedRow) -> RetainedDocument:
+    """One retained markdown document per row; every span offset points into it."""
+    parts: list[str] = []
+    blocks: list[RetainedBlock] = []
+    offset = 0
+
+    def add(locator: str, text: str) -> None:
+        nonlocal offset
+        if not text.strip():
+            return
+        heading = f"## {locator}\n"
+        parts.append(heading)
+        offset += len(heading)
+        start = offset
+        parts.append(text)
+        offset += len(text)
+        parts.append("\n\n")
+        offset += 2
+        blocks.append(RetainedBlock(locator=locator, text=text, start=start, end=start + len(text)))
+
+    add("meta-review", row.meta_review)
+    for review in row.reviews:
+        for field_name in TEXT_FIELDS:
+            add(f"review/{review.id}/{field_name}", getattr(review, field_name) or "")
+    return RetainedDocument(text="".join(parts), blocks=tuple(blocks))
+
+
+def resolve_span(document: str, span: EvidenceSpan) -> str:
+    """Return the span's text, proving the offsets and digest resolve.
+
+    Raises ``SpanResolutionError`` when the span points outside the retained
+    text or the text digest does not match what is stored there.
+    """
+    if span.start_offset is None or span.end_offset is None:
+        raise SpanResolutionError(f"{span.locator}: span has no offsets")
+    start, end = span.start_offset, span.end_offset
+    if not 0 <= start <= end <= len(document):
+        raise SpanResolutionError(
+            f"{span.locator}: offsets {start}:{end} outside retained text of length {len(document)}"
+        )
+    text = document[start:end]
+    if text_digest(text) != span.text_digest:
+        raise SpanResolutionError(f"{span.locator}: text digest does not match the retained text")
+    return text
+
+
+def _leading_int(value: str | None) -> int | None:
+    if not value:
+        return None
+    match = re.match(r"\s*(\d+)", value)
+    return int(match.group(1)) if match else None
+
+
+_RATING_SEVERITY: tuple[tuple[int, int], ...] = ((2, 4), (4, 3), (6, 2), (8, 1))
+
+
+def severity_from_rating(rating: str | None) -> int:
+    parsed = _leading_int(rating)
+    if parsed is None:
+        return 0
+    for ceiling, severity in _RATING_SEVERITY:
+        if parsed <= ceiling:
+            return severity
+    return 0
+
+
+def confidence_from_confidence(confidence: str | None) -> int:
+    parsed = _leading_int(confidence)
+    if parsed is None:
+        return 0
+    return max(0, min(4, parsed - 1))
+
+
+def agreement_from_ratings(ratings: Sequence[int], own: int | None) -> int:
+    if own is None:
+        return 0
+    if len(ratings) < 2:
+        return 4
+    spread = max(ratings) - min(ratings)
+    return max(0, min(4, 4 - spread // 2))
+
+
+def taxonomy_for(text: str) -> tuple[ObjectionCode, ...]:
+    codes = rule_codes(text)
+    return codes or (ObjectionCode.OTHER,)
+
+
+@dataclass
+class _ClaimHandle:
+    """Adapter for ``link_claims``: its protocol declares settable attributes."""
+
+    id: uuid.UUID
+    text: str
+
+
+def _raises_concerns(review: SeedReview) -> bool:
+    return bool((review.weaknesses or "").strip() or (review.questions or "").strip())
+
+
+@dataclass(frozen=True)
+class ExcludedRow:
+    forum: str
+    reason: ExclusionReason
+    detail: str = ""
+
+
+@dataclass(frozen=True)
+class ImportReport:
+    """Counts of one import run plus the exclusions report."""
+
+    seed_dir: str
+    manifest_digest: str
+    dataset_digest: str
+    rows_read: int
+    imported: int
+    replayed: int
+    excluded: int
+    exclusions: dict[str, int]
+    excluded_rows: tuple[ExcludedRow, ...]
+    by_year: dict[int, int]
+    works: int
+    versions: int
+    submissions: int
+    evidence_spans: int
+    claims: int
+    criticisms: int
+
+    @property
+    def records(self) -> dict[str, int]:
+        return {
+            "works": self.works,
+            "versions": self.versions,
+            "submissions": self.submissions,
+            "evidence_spans": self.evidence_spans,
+            "claims": self.claims,
+            "criticisms": self.criticisms,
+        }
+
+    def to_json(self) -> dict[str, object]:
+        return {
+            "seed_dir": self.seed_dir,
+            "manifest_digest": self.manifest_digest,
+            "dataset_digest": self.dataset_digest,
+            "rows_read": self.rows_read,
+            "imported": self.imported,
+            "replayed": self.replayed,
+            "excluded": self.excluded,
+            "exclusions": dict(self.exclusions),
+            "excluded_rows": [
+                {"forum": row.forum, "reason": row.reason.value, "detail": row.detail}
+                for row in self.excluded_rows
+            ],
+            "by_year": {str(year): count for year, count in sorted(self.by_year.items())},
+            "records": self.records,
+        }
+
+
+class RealSeedImporter:
+    """Maps verified seed rows into the store, idempotently per forum."""
+
+    def __init__(self, store: Store, *, project_id: uuid.UUID, actor: str = ACTOR) -> None:
+        self._store = store
+        self._project_id = project_id
+        self._actor = actor
+        self._provenance = Provenance(
+            source=SOURCE_NAME,
+            source_version=SOURCE_REVISION,
+            extractor=IMPORTER_VERSION,
+        )
+
+    async def import_corpus(self, corpus: RealSeedCorpus) -> ImportReport:
+        entries = corpus.load()
+        exclusion_counts: Counter[ExclusionReason] = Counter()
+        excluded_rows: list[ExcludedRow] = []
+        imported = replayed = 0
+        totals: Counter[str] = Counter()
+        by_year: Counter[int] = Counter()
+
+        for entry in entries:
+            if entry.exclusion is not None or entry.row is None:
+                reason = entry.exclusion or ExclusionReason.INVALID_ROW
+                exclusion_counts[reason] += 1
+                excluded_rows.append(
+                    ExcludedRow(forum=entry.forum, reason=reason, detail=entry.detail)
+                )
+                continue
+            by_year[entry.row.year] += 1
+            key = f"real-seed:{entry.forum}"
+            existing = await self._store.idempotency.get(self._project_id, key)
+            record = IdempotencyRecord(
+                project_id=self._project_id,
+                key=key,
+                request_digest=entry.digest,
+                response={},
+            )
+            response = await self._store.idempotency.run_once(
+                record, partial(self._import_entry, entry)
+            )
+            if existing is not None:
+                replayed += 1
+                continue
+            imported += 1
+            for name in _RECORD_COUNTERS:
+                value = response.get(name, 0)
+                totals[name] += value if isinstance(value, int) else 0
+
+        exclusions = {reason.value: exclusion_counts.get(reason, 0) for reason in ExclusionReason}
+        return ImportReport(
+            seed_dir=str(corpus.seed_dir),
+            manifest_digest=corpus.manifest_digest,
+            dataset_digest=corpus.dataset_digest,
+            rows_read=len(entries),
+            imported=imported,
+            replayed=replayed,
+            excluded=len(excluded_rows),
+            exclusions=exclusions,
+            excluded_rows=tuple(excluded_rows),
+            by_year=dict(by_year),
+            works=totals["works"],
+            versions=totals["versions"],
+            submissions=totals["submissions"],
+            evidence_spans=totals["evidence_spans"],
+            claims=totals["claims"],
+            criticisms=totals["criticisms"],
+        )
+
+    async def _import_entry(self, entry: CorpusEntry) -> dict[str, object]:
+        row = entry.row
+        if row is None:
+            raise SeedCorpusError(f"row {entry.forum} is excluded and cannot be imported")
+
+        work = await self._store.works.create(
+            Work(
+                project_id=self._project_id,
+                actor=self._actor,
+                provenance=self._provenance,
+                canonical_id=row.forum,
+                aliases=(row.arxiv_id,) if row.arxiv_id else (),
+                public_attribution=", ".join(row.authors) or None,
+            )
+        )
+        version = await self._store.versions.create(
+            Version(
+                project_id=self._project_id,
+                actor=self._actor,
+                provenance=self._provenance,
+                work_id=work.id,
+                source=SOURCE_NAME,
+                external_id=row.forum,
+                source_revision=SOURCE_REVISION,
+                digest=entry.digest,
+                state=SourceVersionState.VERIFIED,
+            )
+        )
+        submission = await self._store.submissions.create(
+            Submission(
+                project_id=self._project_id,
+                actor=self._actor,
+                provenance=self._provenance,
+                version_id=version.id,
+                venue=VENUE,
+                year=row.year,
+                forum=row.forum,
+                original_decision=row.decision,
+                normalized_decision=(
+                    DecisionCategory.PEER_REVIEWED_REJECTION
+                    if row.is_rejected
+                    else DecisionCategory.UNKNOWN
+                ),
+                label_source=DecisionLabelSource.DATASET_REPORTED,
+                decision_available=bool(row.decision.strip()),
+            )
+        )
+
+        retained = _render_review_document(row)
+        retained_ref = await self._store.artifacts.put(
+            retained.text.encode("utf-8"), "text/markdown"
+        )
+        spans: dict[str, EvidenceSpan] = {}
+        for block in retained.blocks:
+            spans[block.locator] = await self._store.evidence_spans.create(
+                self._span(version.id, retained_ref.digest, block)
+            )
+
+        claims = await self._abstract_claims(row, version.id)
+        criticisms = await self._criticisms(row, spans, claims)
+
+        return {
+            "works": 1,
+            "versions": 1,
+            "submissions": 1,
+            "evidence_spans": len(spans) + len(claims),
+            "claims": len(claims),
+            "criticisms": len(criticisms),
+            "work_id": str(work.id),
+            "version_id": str(version.id),
+            "submission_id": str(submission.id),
+        }
+
+    def _span(self, version_id: uuid.UUID, artifact_digest: str, block: RetainedBlock) -> EvidenceSpan:
+        return EvidenceSpan(
+            project_id=self._project_id,
+            actor=self._actor,
+            provenance=self._provenance,
+            version_id=version_id,
+            locator=block.locator,
+            artifact_digest=artifact_digest,
+            start_offset=block.start,
+            end_offset=block.end,
+            text_digest=text_digest(block.text),
+            extractor=IMPORTER_VERSION,
+            confidence=1.0,
+        )
+
+    async def _abstract_claims(self, row: RealSeedRow, version_id: uuid.UUID) -> tuple[Claim, ...]:
+        if not row.abstract.strip():
+            return ()
+        abstract_ref = await self._store.artifacts.put(row.abstract.encode("utf-8"), "text/plain")
+        document = FixtureTextParser().parse(str(version_id), row.abstract, "text/plain")
+        drafts = extract_claims(document, version_id)
+        persisted = await persist_claims(
+            self._store,
+            project_id=self._project_id,
+            drafts=drafts,
+            artifact_digest=abstract_ref.digest,
+            actor=self._actor,
+            provenance=self._provenance,
+        )
+        return tuple(persisted)
+
+    async def _criticisms(
+        self,
+        row: RealSeedRow,
+        spans: Mapping[str, EvidenceSpan],
+        claims: Sequence[Claim],
+    ) -> tuple[Criticism, ...]:
+        ratings = [
+            parsed
+            for review in row.reviews
+            if (parsed := _leading_int(review.rating)) is not None
+        ]
+        claim_refs = tuple(_ClaimHandle(claim.id, claim.text) for claim in claims)
+        criticisms: list[Criticism] = []
+        for review in row.reviews:
+            issue_text = (
+                "\n".join(
+                    part for part in (review.weaknesses, review.questions) if part and part.strip()
+                )
+                or review.review_text
+                or review.summary
+                or ""
+            )
+            evidence_ids = tuple(
+                spans[locator].id
+                for locator in (
+                    f"review/{review.id}/weaknesses",
+                    f"review/{review.id}/questions",
+                )
+                if locator in spans
+            )
+            criticisms.append(
+                await self._store.criticisms.create(
+                    Criticism(
+                        project_id=self._project_id,
+                        actor=self._actor,
+                        provenance=self._provenance,
+                        source_note=f"hf-seed:{row.forum}:review:{review.id}",
+                        speaker_type="reviewer",
+                        claim_ids=link_claims(issue_text, claim_refs),
+                        taxonomy=taxonomy_for(issue_text),
+                        severity=severity_from_rating(review.rating),
+                        agreement=agreement_from_ratings(ratings, _leading_int(review.rating)),
+                        confidence=confidence_from_confidence(review.confidence),
+                        current_status=(
+                            ObjectionState.UNRESOLVED
+                            if _raises_concerns(review)
+                            else ObjectionState.EXTRACTED
+                        ),
+                        evidence_ids=evidence_ids,
+                    )
+                )
+            )
+
+        if row.meta_review.strip():
+            meta_span = spans.get("meta-review")
+            criticisms.append(
+                await self._store.criticisms.create(
+                    Criticism(
+                        project_id=self._project_id,
+                        actor=self._actor,
+                        provenance=self._provenance,
+                        source_note=f"hf-seed:{row.forum}:meta-review",
+                        speaker_type="meta_review",
+                        claim_ids=link_claims(row.meta_review, claim_refs),
+                        taxonomy=taxonomy_for(row.meta_review),
+                        severity=assess_severity(row.meta_review),
+                        agreement=1,
+                        confidence=assess_confidence(row.meta_review),
+                        current_status=ObjectionState.UNRESOLVED,
+                        evidence_ids=(meta_span.id,) if meta_span is not None else (),
+                    )
+                )
+            )
+        return tuple(criticisms)

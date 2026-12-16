@@ -1,0 +1,16 @@
+{
+  "dataset": "Vidushee/iclr-rejected-papers-with-code-1k",
+  "source_dir": "scratch/hf-seed",
+  "source_file_sha256": {
+    "manifest.jsonl": "3ba72e432b1c367d5062f010e33d6614bcafb802fdc6e8946d32782a8615ed3c",
+    "dataset.jsonl": "a8f990afa2c69d0ecc449a48e951e1702e8da3722ffb139731175b1a344b52b8"
+  },
+  "cut_at": "2026-12-16",
+  "selection": "smallest rows that keep a 2018, a 2019 (meta-review, missing decision) and a 2026 record",
+  "forums": [
+    "SyL9u-WA-",
+    "r1esnoAqt7",
+    "MWtm2f1tyG"
+  ],
+  "rows": 3
+}
