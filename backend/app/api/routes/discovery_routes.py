@@ -13,6 +13,7 @@ from __future__ import annotations
 import base64
 import json
 import uuid
+from collections.abc import Mapping
 from enum import StrEnum
 from typing import Annotated, Any
 
@@ -28,7 +29,6 @@ from app.api.deps import (
     require_role,
 )
 from app.discovery.dispositions import plan_disposition
-from app.discovery.errors import NotFound
 from app.discovery.pipeline import run_pipeline
 from app.discovery.protocols import (
     ProtocolDraftRequest,
@@ -47,12 +47,15 @@ from app.domain.errors import (
     BudgetConflict,
     Conflict,
     InvalidScientificInput,
+    NotFound,
     RevisionConflict,
 )
 from app.domain.types import (
     AuditEvent,
     Candidate,
     CandidateStatus,
+    Claim,
+    Criticism,
     LedgerEntry,
     MutableRecord,
     ProtocolStatus,
@@ -137,18 +140,37 @@ def _permitted(snapshot: Snapshot, record: MutableRecord) -> bool:
     return True
 
 
-async def _candidate_is_permitted(store: Store, candidate: Candidate) -> bool:
-    snapshot = await store.snapshots.get(candidate.project_id, candidate.snapshot_id)
+async def _permission_context(
+    store: Store, project_id: uuid.UUID
+) -> tuple[
+    Mapping[uuid.UUID, Snapshot],
+    Mapping[uuid.UUID, Claim],
+    Mapping[uuid.UUID, Criticism],
+]:
+    """One batched load per record type for a whole page (no per-candidate reads)."""
+    snapshots = {record.id: record for record in await _all(store.snapshots, project_id)}
+    claims = {record.id: record for record in await _all(store.claims, project_id)}
+    criticisms = {record.id: record for record in await _all(store.criticisms, project_id)}
+    return snapshots, claims, criticisms
+
+
+def _candidate_is_permitted(
+    candidate: Candidate,
+    snapshots: Mapping[uuid.UUID, Snapshot],
+    claims: Mapping[uuid.UUID, Claim],
+    criticisms: Mapping[uuid.UUID, Criticism],
+) -> bool:
+    snapshot = snapshots.get(candidate.snapshot_id)
     if snapshot is None:
         return False
     if snapshot.sealed_at is None:
         return True
     for claim_id in candidate.source_claim_ids:
-        claim = await store.claims.get(candidate.project_id, claim_id)
+        claim = claims.get(claim_id)
         if claim is None or not _permitted(snapshot, claim):
             return False
     for objection_id in candidate.objection_ids:
-        criticism = await store.criticisms.get(candidate.project_id, objection_id)
+        criticism = criticisms.get(objection_id)
         if criticism is None or not _permitted(snapshot, criticism):
             return False
     return True
@@ -193,7 +215,7 @@ async def _execute_discovery_run(
 ) -> dict[str, Any]:
     snapshot = await store.snapshots.get(project_id, request.snapshot_id)
     if snapshot is None:
-        raise NotFound("not_found", "snapshot not found", field="snapshot_id")
+        raise NotFound("snapshot", request.snapshot_id)
     validate_run_request(request, snapshot)
     tokens = forecast_tokens(request)
     reserved = forecast_usd(request)
@@ -245,6 +267,7 @@ async def _execute_discovery_run(
             actor=actor,
             limit=request.limit,
             max_cost_usd=request.max_cost_usd,
+            strategies=frozenset(request.strategies),
         )
         for candidate in outcome.candidates:
             try:
@@ -264,6 +287,10 @@ async def _execute_discovery_run(
                 "arm": request.arm.value,
                 "model_policy": request.model_policy,
                 "seed": str(request.seed),
+                "strategies_requested": ",".join(s.value for s in request.strategies),
+                "strategies_honoured": ",".join(
+                    s.value for s in outcome.strategies_honoured
+                ),
                 "token_forecast": str(tokens),
                 "reserved_usd": str(reserved),
                 "candidates": str(len(outcome.candidates)),
@@ -327,7 +354,7 @@ async def list_candidates(
     if min_score is not None and min_score < 0:
         raise InvalidScientificInput("invalid_filter", "min_score must be non-negative", field="min_score")
     after = _decode_cursor(cursor) if cursor else None
-    filtered = [
+    matching = [
         c
         for c in await _all(store.candidates, project_id)
         if (status_filter is None or c.status is status_filter)
@@ -335,11 +362,17 @@ async def list_candidates(
         and (min_score is None or (c.score is not None and c.score >= min_score))
         and (snapshot_id is None or c.snapshot_id == snapshot_id)
         and (after is None or _sort_key(c) > after)
-        and await _candidate_is_permitted(store, c)
     ]
-    filtered.sort(key=_sort_key)
-    page = filtered[:limit]
-    next_cursor = _encode_cursor(_sort_key(page[-1])) if len(filtered) > limit else None
+    matching.sort(key=_sort_key)
+    if matching:
+        snapshots, claims, criticisms = await _permission_context(store, project_id)
+        permitted = [
+            c for c in matching if _candidate_is_permitted(c, snapshots, claims, criticisms)
+        ]
+    else:
+        permitted = []
+    page = permitted[:limit]
+    next_cursor = _encode_cursor(_sort_key(page[-1])) if len(permitted) > limit else None
     page_snapshots = {c.snapshot_id for c in page}
     if snapshot_id is not None:
         resolved_snapshot: uuid.UUID | None = snapshot_id
@@ -420,7 +453,7 @@ async def dispose_candidate(
                 ) from None
         candidate = await store.candidates.get(project_id, candidate_id)
         if candidate is None:
-            raise NotFound("not_found", "candidate not found", field="candidate_id")
+            raise NotFound("candidate", candidate_id)
         if candidate.revision != expected_revision:
             raise RevisionConflict("Candidate", expected_revision, candidate.revision)
         plan = plan_disposition(candidate, decision, reason, tuple(parsed_comparisons), actor)
@@ -538,7 +571,7 @@ async def register_protocol(
     async def register() -> dict[str, object]:
         protocol = await store.protocols.get(project_id, protocol_id)
         if protocol is None:
-            raise NotFound("not_found", "protocol not found", field="protocol_id")
+            raise NotFound("protocol", protocol_id)
         if protocol.status is ProtocolStatus.DRAFT:
             outstanding = await _outstanding_issues(store, project_id, protocol.id)
             if outstanding:

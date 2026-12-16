@@ -54,7 +54,7 @@ from app.discovery.retrieval import (
     fuse,
 )
 from app.discovery.screening import RejectionLog
-from app.discovery.strategies import run_strategies
+from app.discovery.strategies import STRATEGIES, run_strategies
 from app.domain.types import (
     Candidate,
     CandidateStatus,
@@ -106,6 +106,7 @@ DISTINCT_CONTRIBUTION: dict[NoveltyLabel, int] = {
 class PipelineOutcome(BaseModel):
     model_config = ConfigDict(frozen=True)
 
+    strategies_honoured: tuple[StrategyName, ...] = ()
     hits: tuple[StrategyHit, ...] = ()
     retrieval: tuple[RetrievalResult, ...] = ()
     generated: tuple[GeneratedCandidate, ...] = ()
@@ -125,7 +126,11 @@ class _Context(BaseModel):
     retrieval: RetrievalResult
 
 
-def parse_signals(claim: Claim, criticism: Criticism) -> tuple[DiscoverySignals, ...]:
+def parse_signals(
+    claim: Claim,
+    criticism: Criticism,
+    allowed: frozenset[StrategyName] | None = None,
+) -> tuple[DiscoverySignals, ...]:
     """Read explicit ``discovery:<strategy>=<json>`` facts from claim conditions."""
     signals: list[DiscoverySignals] = []
     if not claim.conditions:
@@ -137,6 +142,8 @@ def parse_signals(claim: Claim, criticism: Criticism) -> tuple[DiscoverySignals,
         name, _, payload = entry[len(TAG_PREFIX) :].partition("=")
         try:
             strategy = StrategyName(name.strip())
+            if allowed is not None and strategy not in allowed:
+                continue
             value = SIGNAL_MODELS[strategy].model_validate(json.loads(payload))
         except (ValueError, ValidationError):
             continue
@@ -354,7 +361,13 @@ async def run_pipeline(
     actor: str = "discovery-pipeline",
     limit: int = 10,
     max_cost_usd: float = 0.0,
+    strategies: frozenset[StrategyName] | None = None,
 ) -> PipelineOutcome:
+    honoured = tuple(
+        strategy.name
+        for strategy in STRATEGIES
+        if strategies is None or strategy.name in strategies
+    )
     claims_by_id = {claim.id: claim for claim in claims}
     docs = _snapshot_docs(claims, mechanisms, works)
     search_date = snapshot.cutoff.date() if snapshot.cutoff else utc_now().date()
@@ -367,7 +380,7 @@ async def run_pipeline(
             claim = claims_by_id.get(claim_id)
             if claim is None:
                 continue
-            for signals in parse_signals(claim, criticism):
+            for signals in parse_signals(claim, criticism, strategies):
                 for hit in run_strategies(signals):
                     if not hit.shortlistable():
                         continue
@@ -415,6 +428,7 @@ async def run_pipeline(
             status = _status_for(str(annotated.id), priority)
             persisted.append(annotated.model_copy(update={"status": status}))
     return PipelineOutcome(
+        strategies_honoured=honoured,
         hits=tuple(hits),
         retrieval=tuple(context.retrieval for context in contexts),
         generated=tuple(generated),

@@ -16,6 +16,7 @@ from app.domain.types import (
     ObjectionState,
     Provenance,
     Snapshot,
+    StrategyName,
     Work,
 )
 from app.store.replay_guard import record_hash
@@ -87,6 +88,12 @@ def _feasibility_tag() -> str:
             "quality_equivalent": True,
             "remaining_bottleneck": "data licence",
         }
+    )
+
+
+def _scale_tag() -> str:
+    return "discovery:scale_dependence=" + json.dumps(
+        {"effect": "memory gain", "scales_supported": ["7b"], "planned_sweep_points": 3}
     )
 
 
@@ -180,3 +187,24 @@ async def test_pipeline_requires_structured_facts() -> None:
     outcome = await _run((claim, criticism))
     assert outcome.hits == ()
     assert outcome.candidates == ()
+
+
+async def test_pipeline_executes_only_the_requested_strategies() -> None:
+    claim = _claim(conditions=f"{_feasibility_tag()}; {_scale_tag()}")
+    criticism = _criticism(claim)
+    outcome = await _run(
+        (claim, criticism),
+        strategies=frozenset({StrategyName.CHANGED_FEASIBILITY}),
+    )
+    assert [hit.strategy for hit in outcome.hits] == [StrategyName.CHANGED_FEASIBILITY]
+    assert outcome.strategies_honoured == (StrategyName.CHANGED_FEASIBILITY,)
+
+
+async def test_pipeline_without_a_filter_executes_every_signal() -> None:
+    claim = _claim(conditions=f"{_feasibility_tag()}; {_scale_tag()}")
+    criticism = _criticism(claim)
+    outcome = await _run((claim, criticism))
+    assert {hit.strategy for hit in outcome.hits} == {
+        StrategyName.CHANGED_FEASIBILITY,
+        StrategyName.SCALE_DEPENDENCE,
+    }

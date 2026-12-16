@@ -934,3 +934,75 @@ async def test_idempotency_key_reuse_with_a_different_body_conflicts(
     )
     assert second.status_code == 409
     assert second.json()["code"] == "idempotency_conflict"
+
+
+def _scale_tag() -> str:
+    return "discovery:scale_dependence=" + json.dumps(
+        {"effect": "memory gain", "scales_supported": ["7b"], "planned_sweep_points": 3}
+    )
+
+
+async def test_discovery_run_honours_the_requested_strategy_filter(
+    client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    claim = _claim(project_id, conditions=f"{_feasibility_tag()}; {_scale_tag()}")
+    criticism = _criticism(project_id, claim)
+    for record, repository in (
+        (claim, memory_store.claims),
+        (criticism, memory_store.criticisms),
+    ):
+        await repository.create(record)
+    snapshot = await _seed_snapshot(memory_store, project_id, records=(claim, criticism))
+    response = await client.post(
+        f"/v1/projects/{project_id}/discovery-runs",
+        json=_run_payload(snapshot.id, strategies=["changed_feasibility"]),
+        headers=_headers(),
+    )
+    assert response.status_code == 202
+    listed = await client.get(
+        f"/v1/projects/{project_id}/candidates",
+        params={"snapshot_id": str(snapshot.id)},
+        headers=_headers(role="reader"),
+    )
+    items = listed.json()["items"]
+    assert len(items) == 1
+    assert items[0]["strategy"] == "changed_feasibility"
+    logs, _ = await memory_store.search_logs.list(project_id)
+    assert logs[0].query == "changed_feasibility"
+    assert logs[0].filters["strategies_honoured"] == "changed_feasibility"
+
+
+async def test_candidates_list_reads_records_in_batches(
+    client: AsyncClient,
+    memory_store: InMemoryStore,
+    project_id: uuid.UUID,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    claims = tuple(_claim(project_id) for _ in range(5))
+    criticism = _criticism(project_id, claims[0])
+    for claim in claims:
+        await memory_store.claims.create(claim)
+    await memory_store.criticisms.create(criticism)
+    snapshot = await _seed_snapshot(
+        memory_store, project_id, records=(*claims, criticism)
+    )
+    for index, claim in enumerate(claims):
+        await memory_store.candidates.create(
+            _candidate(project_id, snapshot.id, score=float(index)).model_copy(
+                update={"source_claim_ids": (claim.id,), "objection_ids": (criticism.id,)}
+            )
+        )
+
+    def boom(*args: object, **kwargs: object) -> None:
+        raise AssertionError("per-record get used instead of a batched load")
+
+    monkeypatch.setattr(memory_store.claims, "get", boom)
+    monkeypatch.setattr(memory_store.criticisms, "get", boom)
+    monkeypatch.setattr(memory_store.snapshots, "get", boom)
+    response = await client.get(
+        f"/v1/projects/{project_id}/candidates",
+        params={"snapshot_id": str(snapshot.id)},
+        headers=_headers(role="reader"),
+    )
+    assert response.status_code == 200
+    assert len(response.json()["items"]) == 5
