@@ -16,9 +16,7 @@ idempotent per ``Idempotency-Key``.
 
 from __future__ import annotations
 
-import hashlib
 import itertools
-import json
 import uuid
 from dataclasses import asdict
 from datetime import datetime
@@ -35,10 +33,11 @@ from app.api.deps import (
     get_store,
     require_role,
 )
-from app.domain.errors import Conflict, DomainError, InvalidScientificInput, RevisionConflict
+from app.domain.errors import DomainError, InvalidScientificInput, RevisionConflict
 from app.domain.types import (
     AuditEvent,
     Claim,
+    DecisionCategory,
     MutableRecord,
     Provenance,
     Relation,
@@ -52,7 +51,7 @@ from app.domain.types import (
 )
 from app.lineage.classify import ClaimDifference, ClaimView, compare_versions
 from app.lineage.dependencies import propagate_correction
-from app.shared.idempotency import IdempotencyRecord
+from app.shared.idempotency import IdempotencyRecord, canonical_request_digest
 from app.store.base import Repository, Store
 
 router = APIRouter(tags=["evidence"])
@@ -179,22 +178,40 @@ async def claim_evidence(
         "supporting": supporting,
         "opposing": opposing,
         "objections": objections,
-        "official_decision": await _official_decision(store, project_id, claim.version_id),
+        "official_decision": await _official_decision(store, project_id, claim),
         "replies": replies,
         "version_differences": await _version_differences(store, project_id, claim),
     }
 
 
-async def _official_decision(
-    store: Store, project_id: uuid.UUID, version_id: uuid.UUID
-) -> str | None:
+async def _official_decision(store: Store, project_id: uuid.UUID, claim: Claim) -> str | None:
+    """The venue decision for the claim's version family, returned verbatim.
+
+    OpenReview imports the forum root and its reply notes (decision,
+    meta-review) as separate versions of one work, and the decision lives on a
+    reply note. Resolve through every version of the family, preferring the
+    claim's own version, then a decision that is not UNKNOWN, then the oldest.
+    """
+    claim_version = await store.versions.get(project_id, claim.version_id)
+    family_ids = {claim.version_id}
+    if claim_version is not None:
+        family_ids.update(
+            version.id
+            for version in await _list_all(store.versions, project_id)
+            if version.work_id == claim_version.work_id
+        )
     submissions = sorted(
         (
             submission
             for submission in await _list_all(store.submissions, project_id)
-            if submission.version_id == version_id
+            if submission.version_id in family_ids
         ),
-        key=lambda submission: (submission.created_at, str(submission.id)),
+        key=lambda submission: (
+            submission.version_id != claim.version_id,
+            submission.normalized_decision == DecisionCategory.UNKNOWN,
+            submission.created_at,
+            str(submission.id),
+        ),
     )
     for submission in submissions:
         if submission.decision_available and submission.original_decision:
@@ -300,86 +317,73 @@ async def adjudicate_relation(
         raise InvalidScientificInput(
             "invalid_verdict", "verdict must be verified, disputed or rejected", field="verdict"
         )
-    request_digest = hashlib.sha256(
-        json.dumps(
+    record = IdempotencyRecord(
+        project_id=project_id,
+        key=idempotency_key,
+        request_digest=canonical_request_digest(
             {
                 "relation_id": str(relation_id),
                 "body": body.model_dump(mode="json"),
                 "actor": actor,
                 "expected_revision": expected_revision,
-            },
-            sort_keys=True,
-        ).encode("utf-8")
-    ).hexdigest()
-    cached = await store.idempotency.get(project_id, idempotency_key)
-    if cached is not None:
-        if cached.request_digest != request_digest:
-            raise Conflict(
-                "idempotency_conflict",
-                "Idempotency-Key was already used with a different request",
-                field="Idempotency-Key",
+            }
+        ),
+        response={},
+    )
+
+    async def adjudicate() -> dict[str, object]:
+        relation = await _get_or_404(store.relations, project_id, relation_id, "relation")
+        if relation.revision != expected_revision:
+            raise RevisionConflict("Relation", expected_revision, relation.revision)
+
+        supporting = relation.supporting_span_ids
+        opposing = relation.opposing_span_ids
+        if body.verdict == RelationStatus.VERIFIED:
+            supporting = tuple(dict.fromkeys((*supporting, *body.evidence_ids)))
+        elif body.verdict == RelationStatus.REJECTED:
+            opposing = tuple(dict.fromkeys((*opposing, *body.evidence_ids)))
+        else:
+            supporting = tuple(dict.fromkeys((*supporting, *body.evidence_ids)))
+            opposing = tuple(dict.fromkeys((*opposing, *body.evidence_ids)))
+        updated = relation.model_copy(
+            update={
+                "status": body.verdict,
+                "verifier": actor,
+                "supporting_span_ids": supporting,
+                "opposing_span_ids": opposing,
+                "revision": relation.revision + 1,
+                "updated_at": utc_now(),
+            }
+        )
+        await store.relations.update(updated, expected_revision)
+        await store.audit.append(
+            AuditEvent(
+                project_id=project_id,
+                actor=actor,
+                provenance=Provenance(source="api"),
+                entity_type="relation",
+                entity_id=relation.id,
+                prior_revision=relation.revision,
+                operation="adjudicate",
+                reason=body.reason,
+                correlation_id=uuid.uuid5(
+                    uuid.NAMESPACE_URL, f"{project_id}:{relation_id}:{idempotency_key}"
+                ),
             )
-        return cached.response
+        )
 
-    relation = await _get_or_404(store.relations, project_id, relation_id, "relation")
-    if relation.revision != expected_revision:
-        raise RevisionConflict("Relation", expected_revision, relation.revision)
+        stale: list[dict[str, Any]] = []
+        if body.verdict != RelationStatus.VERIFIED:
+            all_relations = await _list_all(store.relations, project_id)
+            report = propagate_correction(all_relations, _staleness_seeds(relation))
+            stale = [
+                {"id": str(decision.node_id), "depth": decision.depth, "reason": decision.reason}
+                for decision in report.reopened
+            ]
 
-    supporting = relation.supporting_span_ids
-    opposing = relation.opposing_span_ids
-    if body.verdict == RelationStatus.VERIFIED:
-        supporting = tuple(dict.fromkeys((*supporting, *body.evidence_ids)))
-    elif body.verdict == RelationStatus.REJECTED:
-        opposing = tuple(dict.fromkeys((*opposing, *body.evidence_ids)))
-    else:
-        supporting = tuple(dict.fromkeys((*supporting, *body.evidence_ids)))
-        opposing = tuple(dict.fromkeys((*opposing, *body.evidence_ids)))
-    updated = relation.model_copy(
-        update={
-            "status": body.verdict,
-            "verifier": actor,
-            "supporting_span_ids": supporting,
-            "opposing_span_ids": opposing,
-            "revision": relation.revision + 1,
-            "updated_at": utc_now(),
+        return {
+            "relation": updated.model_dump(mode="json"),
+            "stale_dependants": stale,
         }
-    )
-    await store.relations.update(updated, expected_revision)
-    await store.audit.append(
-        AuditEvent(
-            project_id=project_id,
-            actor=actor,
-            provenance=Provenance(source="api"),
-            entity_type="relation",
-            entity_id=relation.id,
-            prior_revision=relation.revision,
-            operation="adjudicate",
-            reason=body.reason,
-            correlation_id=uuid.uuid5(
-                uuid.NAMESPACE_URL, f"{project_id}:{relation_id}:{idempotency_key}"
-            ),
-        )
-    )
 
-    stale: list[dict[str, Any]] = []
-    if body.verdict != RelationStatus.VERIFIED:
-        all_relations = await _list_all(store.relations, project_id)
-        report = propagate_correction(all_relations, _staleness_seeds(relation))
-        stale = [
-            {"id": str(decision.node_id), "depth": decision.depth, "reason": decision.reason}
-            for decision in report.reopened
-        ]
-
-    response: dict[str, Any] = {
-        "relation": updated.model_dump(mode="json"),
-        "stale_dependants": stale,
-    }
-    await store.idempotency.put(
-        IdempotencyRecord(
-            project_id=project_id,
-            key=idempotency_key,
-            request_digest=request_digest,
-            response=response,
-        )
-    )
-    return response
+    return await store.idempotency.run_once(record, adjudicate)

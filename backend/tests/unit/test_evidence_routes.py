@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
@@ -667,3 +668,111 @@ async def test_one_version_difference_per_related_version(
     assert all(difference["status"] == "corrected" for difference in differences)
     assert differences[0]["summary"].startswith("v1 -> v2")
     assert differences[1]["summary"].startswith("v2 -> v3")
+
+
+async def test_official_decision_resolves_through_the_version_family(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    root = await memory_store.versions.create(
+        _version(project_id, work.id, "root", datetime(2026, 1, 1, tzinfo=UTC))
+    )
+    decision_version = await memory_store.versions.create(
+        _version(project_id, work.id, "decision", datetime(2026, 1, 2, tzinfo=UTC))
+    )
+    claim = await memory_store.claims.create(_claim(project_id, root.id, "Gating helps."))
+    await memory_store.submissions.create(
+        _submission(
+            project_id,
+            decision_version.id,
+            original_decision="Reject: lacks novelty (Poster)",
+        )
+    )
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{claim.id}/evidence",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    assert response.json()["official_decision"] == "Reject: lacks novelty (Poster)"
+
+
+async def test_official_decision_does_not_cross_work_families(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    root = await memory_store.versions.create(_version(project_id, work.id, "root"))
+    claim = await memory_store.claims.create(_claim(project_id, root.id, "Gating helps."))
+    other_work = await memory_store.works.create(
+        Work(
+            project_id=project_id,
+            actor="curator",
+            provenance=PROVENANCE,
+            canonical_id="arxiv:9999.0001",
+        )
+    )
+    other_version = await memory_store.versions.create(_version(project_id, other_work.id, "v1"))
+    await memory_store.submissions.create(
+        _submission(project_id, other_version.id, original_decision="Accept (Oral)")
+    )
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{claim.id}/evidence",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    assert response.json()["official_decision"] is None
+
+
+async def test_concurrent_duplicate_adjudication_executes_once(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    relation = await memory_store.relations.create(
+        _relation(project_id, uuid.uuid4(), RelationPredicate.DEPENDS_ON, uuid.uuid4())
+    )
+    headers = {
+        "X-Actor": "curator-1",
+        "X-Role": "curator",
+        "Idempotency-Key": "adj-concurrent",
+        "If-Match-Revision": "1",
+    }
+    payload = {"verdict": "verified", "reason": "ok", "evidence_ids": []}
+    url = f"/v1/projects/{project_id}/relations/{relation.id}/adjudications"
+    first, second = await asyncio.gather(
+        evidence_client.post(url, headers=headers, json=payload),
+        evidence_client.post(url, headers=headers, json=payload),
+    )
+    assert first.status_code == second.status_code == 200
+    assert first.json() == second.json()
+    stored = await memory_store.relations.get(project_id, relation.id)
+    assert stored is not None and stored.revision == 2
+    assert len(await memory_store.audit.list_for(project_id, relation.id)) == 1
+
+
+async def test_failed_adjudication_does_not_burn_the_idempotency_key(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    relation = await memory_store.relations.create(
+        _relation(project_id, uuid.uuid4(), RelationPredicate.DEPENDS_ON, uuid.uuid4())
+    )
+    url = f"/v1/projects/{project_id}/relations/{relation.id}/adjudications"
+    payload = {"verdict": "verified", "reason": "ok", "evidence_ids": []}
+    stale = await evidence_client.post(
+        url,
+        headers={
+            "X-Actor": "curator-1",
+            "X-Role": "curator",
+            "Idempotency-Key": "adj-retry",
+            "If-Match-Revision": "5",
+        },
+        json=payload,
+    )
+    assert stale.status_code == 409
+    retried = await evidence_client.post(
+        url,
+        headers={
+            "X-Actor": "curator-1",
+            "X-Role": "curator",
+            "Idempotency-Key": "adj-retry",
+            "If-Match-Revision": "1",
+        },
+        json=payload,
+    )
+    assert retried.status_code == 200
+    assert retried.json()["relation"]["revision"] == 2
