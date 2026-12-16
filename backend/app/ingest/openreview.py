@@ -28,7 +28,7 @@ from app.ingest.adapter import (
 )
 from app.ingest.coverage import normalize_decision
 from app.ingest.http import HttpFetcher, LiveSourceSettings, PermissionDenied
-from app.ingest.http_client import LiveRightsRecorder
+from app.ingest.http_client import LiveRightsRecorder, resolve_settings
 from app.ingest.retry import VersionUnavailableError
 from app.ingest.rights_matrix import RightsMatrix
 
@@ -79,7 +79,7 @@ class OpenReviewAdapter(LiveRightsRecorder, BaseAdapter):
             raise ValueError("OpenReviewAdapter needs a payload root or a live fetcher")
         self._root = root
         self._fetcher = fetcher
-        self._settings = settings if settings is not None else LiveSourceSettings()
+        self._settings = resolve_settings(settings, fetcher)
         self._invitation_id = invitation
         self._rights_checked_at = rights_checked_at
         self._live_notes: list[dict[str, Any]] = []

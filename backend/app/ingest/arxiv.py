@@ -25,7 +25,7 @@ from app.ingest.adapter import (
     RawRecord,
 )
 from app.ingest.http import HttpFetcher, LiveSourceSettings
-from app.ingest.http_client import LiveRightsRecorder
+from app.ingest.http_client import LiveRightsRecorder, resolve_settings
 from app.ingest.retry import VersionUnavailableError
 from app.ingest.rights_matrix import RightsMatrix
 
@@ -84,7 +84,7 @@ class ArxivAdapter(LiveRightsRecorder, BaseAdapter):
             raise ValueError("ArxivAdapter needs a payload root or a live fetcher")
         self._root = root
         self._fetcher = fetcher
-        self._settings = settings if settings is not None else LiveSourceSettings()
+        self._settings = resolve_settings(settings, fetcher)
         self._query = query
         self._rights_checked_at = rights_checked_at
 

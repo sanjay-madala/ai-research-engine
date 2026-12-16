@@ -23,7 +23,7 @@ from app.ingest.adapter import (
 )
 from app.ingest.coverage import normalize_decision
 from app.ingest.http import HttpFetcher, LiveSourceSettings
-from app.ingest.http_client import LiveRightsRecorder
+from app.ingest.http_client import LiveRightsRecorder, resolve_settings
 from app.ingest.retry import (
     ManifestMismatchError,
     PermissionDeniedError,
@@ -90,7 +90,7 @@ class HuggingFaceSeedAdapter(LiveRightsRecorder, BaseAdapter):
             raise ValueError("live HuggingFaceSeedAdapter needs the dataset seed_url")
         self._root = root
         self._fetcher = fetcher
-        self._settings = settings if settings is not None else LiveSourceSettings()
+        self._settings = resolve_settings(settings, fetcher)
         self._seed_url = seed_url
         self._rights_checked_at = rights_checked_at
         self._manifest_cache: bytes | None = None

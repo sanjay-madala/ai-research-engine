@@ -212,3 +212,29 @@ async def test_live_exact_version_resolution() -> None:
 
     with pytest.raises(VersionUnavailableError):
         await adapter.fetch_version("S2", "99")
+
+
+@respx.mock
+def test_exported_token_reaches_the_request_header(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENREVIEW_TOKEN", "env-token")
+    monkeypatch.setenv("OPENREVIEW_BASE_URL", "https://openreview.example.test")
+    route = respx.get("https://openreview.example.test/notes").mock(
+        return_value=httpx.Response(200, json={"notes": []})
+    )
+    adapter = OpenReviewAdapter(None, fetcher=HttpxFetcher())
+
+    adapter.notes_by_forum("S2")
+
+    assert route.calls[0].request.headers["Authorization"] == "Bearer env-token"
+
+
+@respx.mock
+def test_adapter_reuses_the_fetchers_settings(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("OPENREVIEW_TOKEN", raising=False)
+    settings = LiveSourceSettings(openreview_token="tok-123")
+    route = respx.get(API).mock(return_value=httpx.Response(200, json={"notes": []}))
+    adapter = OpenReviewAdapter(None, fetcher=HttpxFetcher(settings))
+
+    adapter.notes_by_forum("S2")
+
+    assert route.calls[0].request.headers["Authorization"] == "Bearer tok-123"

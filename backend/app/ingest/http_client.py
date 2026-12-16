@@ -12,6 +12,7 @@ from __future__ import annotations
 import time
 from collections.abc import Callable, Mapping
 from datetime import datetime
+from typing import Protocol, runtime_checkable
 from urllib.parse import urlparse
 
 import httpx
@@ -43,6 +44,25 @@ PUBLIC_API_TERMS: Mapping[str, str] = {
 def _host(url: str) -> str:
     parsed = urlparse(url)
     return (parsed.hostname or parsed.netloc).casefold()
+
+
+@runtime_checkable
+class SettingsProvider(Protocol):
+    """A fetcher that carries the settings it was built with."""
+
+    @property
+    def settings(self) -> LiveSourceSettings: ...
+
+
+def resolve_settings(
+    settings: LiveSourceSettings | None, fetcher: object | None
+) -> LiveSourceSettings:
+    """One settings source: the explicit argument, the fetcher's, then the environment."""
+    if settings is not None:
+        return settings
+    if fetcher is not None and isinstance(fetcher, SettingsProvider):
+        return fetcher.settings
+    return LiveSourceSettings.from_env()
 
 
 class TokenBucket:

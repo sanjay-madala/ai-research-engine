@@ -28,7 +28,7 @@ from app.ingest.adapter import (
     payload_files,
 )
 from app.ingest.http import HttpFetcher, LiveSourceSettings
-from app.ingest.http_client import LiveRightsRecorder
+from app.ingest.http_client import LiveRightsRecorder, resolve_settings
 from app.ingest.retry import SourceError, VersionUnavailableError
 from app.ingest.rights_matrix import RightsMatrix
 
@@ -150,7 +150,7 @@ class OpenAlexAdapter(LiveRightsRecorder, BaseAdapter):
         self._default_query = query
         self._last_query = query
         self._fetcher = fetcher
-        self._settings = settings if settings is not None else LiveSourceSettings()
+        self._settings = resolve_settings(settings, fetcher)
         self._mailto = mailto if mailto is not None else os.environ.get("SL_CONTACT_EMAIL")
         self._rights_checked_at = rights_checked_at
 

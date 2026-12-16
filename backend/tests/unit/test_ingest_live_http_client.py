@@ -15,7 +15,7 @@ from app.ingest.http import (
     RetryPolicy,
     TransientFetchError,
 )
-from app.ingest.http_client import HttpxFetcher, public_api_rights
+from app.ingest.http_client import HttpxFetcher, public_api_rights, resolve_settings
 
 ARXIV_URL = "https://export.arxiv.org/api/query"
 OPENALEX_URL = "https://api.openalex.org/works"
@@ -257,3 +257,22 @@ def test_public_api_rights_allow_metadata_and_block_everything_else() -> None:
     assert "2026-12-16" in by_use[RightsUse.METADATA_INDEXING].basis
     assert by_use[RightsUse.METADATA_INDEXING].checked_at == NOW
     assert by_use[RightsUse.METADATA_INDEXING].responsible_role == "curator"
+
+
+def test_settings_resolution_prefers_explicit_then_fetcher_then_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("SL_USER_AGENT", "env-agent/1")
+    explicit = LiveSourceSettings(user_agent="explicit/1")
+    fetcher_settings = LiveSourceSettings(user_agent="fetcher/1")
+    fetcher = HttpxFetcher(fetcher_settings)
+
+    assert resolve_settings(explicit, fetcher) is explicit
+    assert resolve_settings(None, fetcher) is fetcher_settings
+    assert resolve_settings(None, None).user_agent == "env-agent/1"
+
+    class BareFetcher:
+        def get(self, url: str) -> object:
+            raise NotImplementedError
+
+    assert resolve_settings(None, BareFetcher()).user_agent == "env-agent/1"  # type: ignore[arg-type]
