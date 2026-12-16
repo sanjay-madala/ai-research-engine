@@ -121,7 +121,7 @@ export function createAnalysisApi(
 ): AnalysisApi {
   const baseUrl = normalizeBaseUrl(options.baseUrl ?? DEFAULT_API_BASE_URL)
   const actor = options.actor && options.actor.trim() !== '' ? options.actor : 'secondlook-ui'
-  const role = options.role && options.role.trim() !== '' ? options.role : 'reader'
+  const role = options.role?.trim() || import.meta.env.VITE_ROLE?.trim() || 'reader'
   const projectId =
     options.projectId && options.projectId.trim() !== ''
       ? options.projectId.trim()
