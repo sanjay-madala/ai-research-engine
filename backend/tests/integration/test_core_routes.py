@@ -6,12 +6,20 @@ import asyncio
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
-from httpx import AsyncClient
+from httpx import ASGITransport, AsyncClient
 
-from app.domain.types import Claim, Version, Work, utc_now
+from app.domain.types import (
+    Claim,
+    RightsDecision,
+    RightsUse,
+    SourceVersionState,
+    Work,
+    utc_now,
+)
 from app.store.postgres import PostgresStore
 
 HEADERS = {"X-Actor": "curator-1", "X-Role": "curator", "Idempotency-Key": "snapshot-key-1"}
@@ -30,14 +38,14 @@ async def test_create_snapshot_seals_manifest_covering_permitted_records(
     store: PostgresStore,
     project_id: uuid.UUID,
     make_work: Callable[..., Work],
-    make_version: Callable[..., Version],
+    make_version_with_rights: Callable[..., Any],
 ) -> None:
     work = await store.works.create(make_work())
-    permitted = await store.versions.create(
-        make_version(work.id, public_time=datetime(2024, 1, 1, tzinfo=UTC))
+    permitted = await make_version_with_rights(
+        work.id, public_time=datetime(2024, 1, 1, tzinfo=UTC)
     )
-    after_cutoff = await store.versions.create(
-        make_version(work.id, public_time=datetime(2030, 1, 1, tzinfo=UTC))
+    after_cutoff = await make_version_with_rights(
+        work.id, public_time=datetime(2030, 1, 1, tzinfo=UTC)
     )
     cutoff = datetime.now(UTC) + timedelta(hours=1)
 
@@ -276,3 +284,128 @@ async def test_failed_seal_rolls_back_snapshot_and_idempotency(
         snapshots_url(project_id), headers=HEADERS, json={"mode": "live_discovery"}
     )
     assert retry.status_code == 201
+
+
+async def test_quarantined_version_never_enters_a_sealed_manifest(
+    client: AsyncClient,
+    store: PostgresStore,
+    project_id: uuid.UUID,
+    make_work: Callable[..., Work],
+    make_version_with_rights: Callable[..., Any],
+) -> None:
+    work = await store.works.create(make_work())
+    quarantined = await make_version_with_rights(
+        work.id, state=SourceVersionState.QUARANTINED
+    )
+
+    response = await client.post(
+        snapshots_url(project_id), headers=HEADERS, json={"mode": "live_discovery"}
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["coverage"]["excluded_ineligible_state"] == 1
+    snapshot = await store.snapshots.get(project_id, uuid.UUID(body["snapshot_id"]))
+    assert snapshot is not None
+    assert quarantined.id not in snapshot.permitted_record_ids
+    assert str(quarantined.id) not in snapshot.record_hashes
+
+
+async def test_denied_and_unknown_rights_uses_are_excluded_with_a_reason(
+    client: AsyncClient,
+    store: PostgresStore,
+    project_id: uuid.UUID,
+    make_work: Callable[..., Work],
+    make_version_with_rights: Callable[..., Any],
+) -> None:
+    work = await store.works.create(make_work())
+    denied = await make_version_with_rights(
+        work.id, decisions={RightsUse.MODEL_PROCESSING: RightsDecision.DENIED}
+    )
+    unknown = await make_version_with_rights(work.id, with_rights=False)
+
+    response = await client.post(
+        snapshots_url(project_id), headers=HEADERS, json={"mode": "live_discovery"}
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["coverage"]["excluded_rights"] == {
+        "metadata_indexing:unknown": 1,
+        "model_processing:denied": 1,
+    }
+    snapshot = await store.snapshots.get(project_id, uuid.UUID(body["snapshot_id"]))
+    assert snapshot is not None
+    assert denied.id not in snapshot.permitted_record_ids
+    assert unknown.id not in snapshot.permitted_record_ids
+
+
+async def test_snapshot_audit_event_carries_the_trace_correlation(
+    client: AsyncClient, store: PostgresStore, project_id: uuid.UUID
+) -> None:
+    trace_id = uuid.uuid4()
+    response = await client.post(
+        snapshots_url(project_id),
+        headers={**HEADERS, "X-Trace-Id": str(trace_id)},
+        json={"mode": "live_discovery"},
+    )
+
+    assert response.status_code == 201
+    snapshot_id = uuid.UUID(response.json()["snapshot_id"])
+    events = await store.audit.list_for(project_id, snapshot_id)
+    assert [event.operation for event in events] == ["snapshot.sealed"]
+    assert events[0].correlation_id == trace_id
+
+
+def test_runtime_env_parsing(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from app.runtime import artifact_dir_from_env, database_url_from_env
+
+    monkeypatch.setenv("DATABASE_URL", "postgresql+asyncpg://user:pass@db:5432/other")
+    monkeypatch.setenv("SL_ARTIFACT_DIR", str(tmp_path / "blobs"))
+    assert database_url_from_env() == "postgresql+asyncpg://user:pass@db:5432/other"
+    assert artifact_dir_from_env() == tmp_path / "blobs"
+
+
+def test_runtime_env_defaults(monkeypatch: pytest.MonkeyPatch) -> None:
+    from app.runtime import (
+        DEFAULT_ARTIFACT_DIR,
+        DEFAULT_DATABASE_URL,
+        artifact_dir_from_env,
+        database_url_from_env,
+    )
+
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+    monkeypatch.delenv("SL_ARTIFACT_DIR", raising=False)
+    assert database_url_from_env() == DEFAULT_DATABASE_URL
+    assert artifact_dir_from_env() == DEFAULT_ARTIFACT_DIR
+
+
+async def test_wired_app_serves_health(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    from app.main import create_app
+    from app.runtime import lifespan
+
+    monkeypatch.setenv("SL_ARTIFACT_DIR", str(tmp_path / "blobs"))
+    app = create_app()
+    app.router.lifespan_context = lifespan
+    async with app.router.lifespan_context(app):
+        assert app.state.store is not None
+        transport = ASGITransport(app=app)
+        async with AsyncClient(transport=transport, base_url="http://test") as wired:
+            response = await wired.get("/v1/health")
+        assert response.status_code == 200
+        assert response.json() == {"status": "ok"}
+
+
+async def test_build_store_from_env_uses_the_artifact_dir(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from app.runtime import build_store_from_env
+
+    monkeypatch.setenv("SL_ARTIFACT_DIR", str(tmp_path / "blobs"))
+    store = build_store_from_env()
+    try:
+        ref = await store.artifacts.put(b"payload", "text/plain")
+        assert (tmp_path / "blobs").exists()
+        assert await store.artifacts.get(ref) == b"payload"
+    finally:
+        await store.dispose()

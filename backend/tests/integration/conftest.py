@@ -7,9 +7,11 @@ run; each test starts from truncated tables.
 
 from __future__ import annotations
 
+import json
 import os
 import uuid
 from collections.abc import AsyncIterator, Callable, Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -26,7 +28,17 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
-from app.domain.types import Claim, EvidenceSpan, Provenance, Version, Work
+from app.domain.types import (
+    AuditEvent,
+    Claim,
+    EvidenceSpan,
+    Provenance,
+    RightsDecision,
+    RightsUse,
+    SourceVersionState,
+    Version,
+    Work,
+)
 from app.store.artifacts import LocalFileArtifactStore
 from app.store.models import Base
 from app.store.postgres import PostgresStore
@@ -162,5 +174,65 @@ def make_claim(project_id: uuid.UUID) -> Callable[..., Claim]:
         }
         values.update(overrides)
         return Claim(**values)
+
+    return _make
+
+
+@pytest.fixture
+def make_version_with_rights(
+    store: PostgresStore,
+    project_id: uuid.UUID,
+    make_version: Callable[..., Version],
+) -> Callable[..., Any]:
+    """Create a version the way the ingest route does: metadata artifact with
+    per-use rights records, an audit event carrying its digest, and
+    ``Version.rights_id`` pointing at that event."""
+
+    async def _make(
+        work_id: uuid.UUID,
+        *,
+        decisions: dict[RightsUse, RightsDecision] | None = None,
+        state: SourceVersionState = SourceVersionState.VERIFIED,
+        public_time: datetime | None = None,
+        with_rights: bool = True,
+    ) -> Version:
+        version = make_version(work_id, state=state, public_time=public_time)
+        if not with_rights:
+            return await store.versions.create(version)
+        decisions = decisions or {}
+        uses = (
+            RightsUse.METADATA_INDEXING,
+            RightsUse.LOCAL_STORAGE,
+            RightsUse.MODEL_PROCESSING,
+            RightsUse.EXCERPTING,
+        )
+        rights = [
+            {
+                "use": use.value,
+                "decision": decisions.get(use, RightsDecision.ALLOWED).value,
+                "basis": "integration fixture",
+                "checked_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
+                "responsible_role": "curator",
+            }
+            for use in uses
+        ]
+        reference = await store.artifacts.put(
+            json.dumps({"rights": rights}).encode(), "application/json"
+        )
+        event = await store.audit.append(
+            AuditEvent(
+                project_id=project_id,
+                actor="test-actor",
+                provenance=Provenance(source="integration-test"),
+                entity_type="version",
+                entity_id=version.id,
+                prior_revision=0,
+                operation="corpus.imported",
+                reason=json.dumps({"metadata_digest": reference.digest}),
+                correlation_id=uuid.uuid4(),
+            )
+        )
+        version = version.model_copy(update={"rights_id": event.id})
+        return await store.versions.create(version)
 
     return _make

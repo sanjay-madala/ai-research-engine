@@ -13,7 +13,7 @@ import base64
 import json
 import tempfile
 import uuid
-from collections.abc import Awaitable, Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from datetime import datetime
@@ -24,7 +24,7 @@ from typing import Any, cast
 from sqlalchemy import Table, and_, func, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import DBAPIError, IntegrityError
-from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
 from app.domain.errors import (
     BudgetConflict,
@@ -40,7 +40,7 @@ from app.domain.types import (
     Version,
     utc_now,
 )
-from app.shared.idempotency import IdempotencyRecord
+from app.shared.idempotency import Action, IdempotencyRecord
 from app.store.artifacts import LocalFileArtifactStore
 from app.store.base import ArtifactStore
 from app.store.models import (
@@ -62,6 +62,14 @@ _RESERVATION_RELEASED = "released"
 _REQUEST_CORRELATION: ContextVar[uuid.UUID | None] = ContextVar(
     "request_correlation", default=None
 )
+
+_CURRENT_SESSION: ContextVar[AsyncSession | None] = ContextVar(
+    "store_current_session", default=None
+)
+
+
+def current_correlation_id() -> uuid.UUID | None:
+    return _REQUEST_CORRELATION.get()
 
 
 @contextmanager
@@ -157,6 +165,9 @@ class PostgresRepository[T: MutableRecord]:
         return values
 
     async def create(self, record: T) -> T:
+        ambient = _CURRENT_SESSION.get()
+        if ambient is not None:
+            return await self.create_in_session(ambient, record)
         async with self._session_factory() as session:
             try:
                 await self.create_in_session(session, record)
@@ -180,68 +191,82 @@ class PostgresRepository[T: MutableRecord]:
         return record
 
     async def get(self, project_id: uuid.UUID, record_id: uuid.UUID) -> T | None:
+        ambient = _CURRENT_SESSION.get()
+        if ambient is not None:
+            return await self.get_in_session(ambient, project_id, record_id)
+        async with self._session_factory() as session:
+            return await self.get_in_session(session, project_id, record_id)
+
+    async def get_in_session(
+        self, session: AsyncSession, project_id: uuid.UUID, record_id: uuid.UUID
+    ) -> T | None:
         statement = select(self._table.c.payload).where(
             self._table.c.id == record_id,
             self._table.c.project_id == project_id,
         )
-        async with self._session_factory() as session:
-            payload = (await session.execute(statement)).scalar_one_or_none()
+        payload = (await session.execute(statement)).scalar_one_or_none()
         if payload is None:
             return None
         return self._model_cls.model_validate(payload)
 
     async def update(self, record: T, expected_revision: int) -> T:
+        ambient = _CURRENT_SESSION.get()
+        if ambient is not None:
+            return await self.update_in_session(ambient, record, expected_revision)
         async with self._session_factory() as session, session.begin():
-            row = (
-                await session.execute(
-                    select(self._table.c.payload, self._table.c.revision)
-                    .where(
-                        self._table.c.id == record.id,
-                        self._table.c.project_id == record.project_id,
-                    )
-                    .with_for_update()
-                )
-            ).first()
-            if row is None:
-                raise Conflict(
-                    "not_found", f"{self._entity_type} {record.id} does not exist"
-                )
-            current = self._model_cls.model_validate(row.payload)
-            if row.revision != expected_revision:
-                raise RevisionConflict(self._entity_type, expected_revision, row.revision)
-            # Envelope columns are indexed copies of the payload (R8): pin
-            # created_at so column and payload can never diverge.
-            pinned: T = record.model_copy(update={"created_at": current.created_at})
-            if self._update_guard is not None:
-                self._update_guard(current, pinned)
-            if pinned.revision != expected_revision + 1:
-                raise Conflict(
-                    "invalid_revision",
-                    "update must advance revision by one",
-                    field="revision",
-                )
+            return await self.update_in_session(session, record, expected_revision)
+
+    async def update_in_session(
+        self, session: AsyncSession, record: T, expected_revision: int
+    ) -> T:
+        row = (
             await session.execute(
-                self._table.update()
+                select(self._table.c.payload, self._table.c.revision)
                 .where(
-                    self._table.c.id == pinned.id,
-                    self._table.c.project_id == pinned.project_id,
+                    self._table.c.id == record.id,
+                    self._table.c.project_id == record.project_id,
                 )
-                .values(**self._update_values(pinned))
+                .with_for_update()
             )
-            await _insert_audit(
-                session,
-                AuditEvent(
-                    project_id=pinned.project_id,
-                    actor=pinned.actor,
-                    provenance=pinned.provenance,
-                    entity_type=self._entity_type,
-                    entity_id=pinned.id,
-                    prior_revision=expected_revision,
-                    operation="update",
-                    reason=f"{self._entity_type.lower()}.update",
-                    correlation_id=_REQUEST_CORRELATION.get() or uuid.uuid4(),
-                ),
+        ).first()
+        if row is None:
+            raise Conflict("not_found", f"{self._entity_type} {record.id} does not exist")
+        current = self._model_cls.model_validate(row.payload)
+        if row.revision != expected_revision:
+            raise RevisionConflict(self._entity_type, expected_revision, row.revision)
+        # Envelope columns are indexed copies of the payload (R8): pin
+        # created_at so column and payload can never diverge.
+        pinned: T = record.model_copy(update={"created_at": current.created_at})
+        if self._update_guard is not None:
+            self._update_guard(current, pinned)
+        if pinned.revision != expected_revision + 1:
+            raise Conflict(
+                "invalid_revision",
+                "update must advance revision by one",
+                field="revision",
             )
+        await session.execute(
+            self._table.update()
+            .where(
+                self._table.c.id == pinned.id,
+                self._table.c.project_id == pinned.project_id,
+            )
+            .values(**self._update_values(pinned))
+        )
+        await _insert_audit(
+            session,
+            AuditEvent(
+                project_id=pinned.project_id,
+                actor=pinned.actor,
+                provenance=pinned.provenance,
+                entity_type=self._entity_type,
+                entity_id=pinned.id,
+                prior_revision=expected_revision,
+                operation="update",
+                reason=f"{self._entity_type.lower()}.update",
+                correlation_id=current_correlation_id() or uuid.uuid4(),
+            ),
+        )
         return pinned
 
     async def list_in_session(
@@ -282,9 +307,11 @@ class PostgresRepository[T: MutableRecord]:
     async def list(
         self, project_id: uuid.UUID, cursor: str | None = None, limit: int = 50
     ) -> tuple[list[T], str | None]:
+        ambient = _CURRENT_SESSION.get()
+        if ambient is not None:
+            return await self.list_in_session(ambient, project_id, cursor, limit)
         async with self._session_factory() as session:
             return await self.list_in_session(session, project_id, cursor, limit)
-
 
 
 class PostgresAuditLog:
@@ -292,6 +319,10 @@ class PostgresAuditLog:
         self._session_factory = session_factory
 
     async def append(self, event: AuditEvent) -> AuditEvent:
+        ambient = _CURRENT_SESSION.get()
+        if ambient is not None:
+            await _insert_audit(ambient, event)
+            return event
         async with self._session_factory() as session:
             await _insert_audit(session, event)
             await session.commit()
@@ -413,7 +444,7 @@ class PostgresLedger:
             ).scalar_one_or_none()
             if row is None:
                 raise Conflict(
-                    "reservation_not_found",
+                    "not_found",
                     f"reservation {reservation_id} does not exist",
                     field="reservation_id",
                 )
@@ -560,19 +591,18 @@ class PostgresIdempotency:
                 )
 
     async def run_once(
-        self,
-        project_id: uuid.UUID,
-        key: str,
-        request_digest: str,
-        action: Callable[[AsyncSession], Awaitable[dict[str, Any]]],
-    ) -> dict[str, Any]:
-        """Run ``action`` exactly once per (project, key) and return its response."""
+        self, record: IdempotencyRecord, action: Action
+    ) -> dict[str, object]:
+        """Run ``action`` exactly once per (project, key) and return its response.
+
+        The key is reserved first inside a REPEATABLE READ transaction; store
+        calls made by ``action`` join that same transaction (see
+        ``_CURRENT_SESSION``), so the side effects and the stored response
+        commit or roll back together.
+        """
         for _attempt in range(3):
             try:
                 async with self._session_factory() as session, session.begin():
-                    # One snapshot for the whole action: the manifest is a
-                    # consistent cut, and the snapshot row commits atomically
-                    # with the idempotency record.
                     await session.execute(
                         text("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
                     )
@@ -580,9 +610,9 @@ class PostgresIdempotency:
                         await session.execute(
                             pg_insert(IdempotencyRecordRow)
                             .values(
-                                project_id=project_id,
-                                key=key,
-                                request_digest=request_digest,
+                                project_id=record.project_id,
+                                key=record.key,
+                                request_digest=record.request_digest,
                                 response=None,
                                 created_at=utc_now(),
                             )
@@ -591,12 +621,16 @@ class PostgresIdempotency:
                         )
                     ).first()
                     if inserted is not None:
-                        response = await action(session)
+                        token = _CURRENT_SESSION.set(session)
+                        try:
+                            response = await action()
+                        finally:
+                            _CURRENT_SESSION.reset(token)
                         await session.execute(
                             update(IdempotencyRecordRow)
                             .where(
-                                IdempotencyRecordRow.project_id == project_id,
-                                IdempotencyRecordRow.key == key,
+                                IdempotencyRecordRow.project_id == record.project_id,
+                                IdempotencyRecordRow.key == record.key,
                             )
                             .values(response=response)
                         )
@@ -611,10 +645,10 @@ class PostgresIdempotency:
             # Another request owns the key. Its transaction has committed (the
             # conflicting insert waited for it), so read the stored outcome in
             # a fresh transaction where the row is visible.
-            stored = await self.get(project_id, key)
+            stored = await self.get(record.project_id, record.key)
             if stored is None:
                 continue
-            if stored.request_digest != request_digest:
+            if stored.request_digest != record.request_digest:
                 raise Conflict(
                     "idempotency_conflict",
                     "Idempotency-Key was reused with a different request",
@@ -661,7 +695,9 @@ class PostgresStore:
         session_factory: SessionFactory,
         artifacts: ArtifactStore | None = None,
         ceiling_usd: float = 10_000.0,
+        engine: AsyncEngine | None = None,
     ) -> None:
+        self._engine = engine
         repositories: dict[str, PostgresRepository[Any]] = {}
         for name, (row_class, model_class) in RECORD_TYPES.items():
             extra_columns = _version_identity if name == "versions" else None
@@ -697,3 +733,8 @@ class PostgresStore:
             if artifacts is not None
             else LocalFileArtifactStore(Path(tempfile.gettempdir()) / "secondlook-artifacts")
         )
+
+    async def dispose(self) -> None:
+        """Release the engine this store owns, if any."""
+        if self._engine is not None:
+            await self._engine.dispose()

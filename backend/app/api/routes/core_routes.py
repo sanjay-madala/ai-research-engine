@@ -6,34 +6,35 @@ Registration (orchestrator applies in ``app/api/router.py``):
 
 from __future__ import annotations
 
-import hashlib
 import json
 import uuid
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Annotated, Any, Protocol, cast
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, Header
 from pydantic import BaseModel, ConfigDict, Field
-from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import get_actor, get_idempotency_key, get_role, get_store, require_role
-from app.domain.errors import Conflict, InvalidScientificInput
+from app.domain.errors import InvalidScientificInput
 from app.domain.types import (
     AuditEvent,
     Mode,
     MutableRecord,
     Provenance,
+    RightsDecision,
+    RightsUse,
     Role,
     Snapshot,
+    Version,
     utc_now,
 )
-from app.shared.idempotency import IdempotencyRecord
-from app.store.base import Repository, Store
-from app.store.postgres import correlation_scope
+from app.ingest.coverage import benchmark_eligible
+from app.shared.idempotency import IdempotencyRecord, canonical_request_digest
+from app.shared.rights import RightsRecord
+from app.store.base import ArtifactRef, Repository, Store
+from app.store.postgres import correlation_scope, current_correlation_id
 from app.store.replay_guard import manifest_digest, record_hash, record_public_time
-
-router = APIRouter(prefix="/projects/{project_id}", tags=["core"])
 
 _MEMBER_ROLES = frozenset(
     {
@@ -67,20 +68,43 @@ COLLECTIONS = (
 ALLOWED_FILTERS = frozenset({"entity_types", "ids"})
 INDEX_VERSION = "index-v1"
 
-def get_correlation_id(x_correlation_id: str | None = Header(default=None)) -> uuid.UUID:
-    if x_correlation_id:
+# Uses that a sealed evidence snapshot implies: discovery reads it, models and
+# exports process it, and it is stored locally.
+SNAPSHOT_USES: tuple[RightsUse, ...] = (
+    RightsUse.METADATA_INDEXING,
+    RightsUse.LOCAL_STORAGE,
+    RightsUse.MODEL_PROCESSING,
+    RightsUse.EXCERPTING,
+)
+
+
+def get_correlation_id(x_trace_id: str | None = Header(default=None)) -> uuid.UUID:
+    if x_trace_id:
         try:
-            return uuid.UUID(x_correlation_id)
+            return uuid.UUID(x_trace_id)
         except ValueError:
-            return uuid.uuid5(uuid.NAMESPACE_URL, x_correlation_id)
+            return uuid.uuid5(uuid.NAMESPACE_URL, x_trace_id)
     return uuid.uuid4()
 
 
+async def correlation_dependency(
+    correlation_id: Annotated[uuid.UUID, Depends(get_correlation_id)],
+) -> AsyncIterator[None]:
+    """Bind one correlation id for every audit event caused by this request."""
+    with correlation_scope(correlation_id):
+        yield
+
+
 ActorDep = Annotated[str, Depends(get_actor)]
-CorrelationDep = Annotated[uuid.UUID, Depends(get_correlation_id)]
 RoleDep = Annotated[Role, Depends(get_role)]
 IdempotencyKeyDep = Annotated[str, Depends(get_idempotency_key)]
 StoreDep = Annotated[Store, Depends(get_store)]
+
+router = APIRouter(
+    prefix="/projects/{project_id}",
+    tags=["core"],
+    dependencies=[Depends(correlation_dependency)],
+)
 
 
 class SnapshotRequest(BaseModel):
@@ -100,13 +124,11 @@ class SnapshotResponse(BaseModel):
 
 
 def _request_digest(project_id: uuid.UUID, body: SnapshotRequest, cutoff: datetime | None) -> str:
-    # Project-scoped and normalized: the same instant in another offset, or the
-    # same key in another project, must not collide with this request.
+    # One shared canonicalization (R13). The payload is project-scoped and the
+    # cutoff is normalized, so the same instant in another offset replays.
     document = body.model_dump(mode="json")
     document["cutoff"] = cutoff.isoformat() if cutoff is not None else None
-    document["project_id"] = str(project_id)
-    canonical = json.dumps(document, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return canonical_request_digest({"project_id": str(project_id), "body": document})
 
 
 def _normalized_cutoff(body: SnapshotRequest) -> datetime | None:
@@ -118,20 +140,6 @@ def _normalized_cutoff(body: SnapshotRequest) -> datetime | None:
             "cutoff_must_be_utc", "cutoff must be timezone-aware UTC", field="cutoff"
         )
     return cutoff.astimezone(UTC)
-
-
-class SessionScopedRepository(Protocol):
-    """The Postgres repository extras used to read and write one transaction."""
-
-    async def list_in_session(
-        self,
-        session: AsyncSession,
-        project_id: uuid.UUID,
-        cursor: str | None = None,
-        limit: int = 50,
-    ) -> tuple[list[Any], str | None]: ...
-
-    async def create_in_session(self, session: AsyncSession, record: Any) -> Any: ...
 
 
 def _parse_filters(filters: dict[str, Any]) -> tuple[list[str], set[uuid.UUID] | None]:
@@ -172,56 +180,151 @@ def _parse_filters(filters: dict[str, Any]) -> tuple[list[str], set[uuid.UUID] |
     return list(entity_types), ids
 
 
-async def _iter_records(
-    store: Store,
-    project_id: uuid.UUID,
-    entity_types: list[str],
-    session: AsyncSession | None,
-) -> AsyncIterator[tuple[str, MutableRecord]]:
-    """Stream records; with a session every read shares one transaction."""
+async def _collect_records(
+    store: Store, project_id: uuid.UUID, entity_types: list[str]
+) -> list[tuple[str, MutableRecord]]:
+    """Read every selected collection inside the caller's transaction."""
+    collected: list[tuple[str, MutableRecord]] = []
     for name in entity_types:
         repository: Repository[Any] = getattr(store, name)
         cursor: str | None = None
         while True:
-            if session is not None:
-                reader = cast(SessionScopedRepository, repository)
-                page, cursor = await reader.list_in_session(session, project_id, cursor, 100)
-            else:
-                page, cursor = await repository.list(project_id, cursor, 100)
-            for record in page:
-                yield name, record
+            page, cursor = await repository.list(project_id, cursor=cursor, limit=100)
+            collected.extend((name, record) for record in page)
             if cursor is None:
                 break
+    return collected
+
+
+async def _version_rights(
+    store: Store, project_id: uuid.UUID, version: Version
+) -> tuple[RightsRecord, ...]:
+    """Resolve the durable per-use rights records recorded at import.
+
+    Ingest stores the rights declaration in the metadata artefact and points
+    ``Version.rights_id`` at the audit event whose reason carries that
+    artefact's digest. Missing or unreadable data stays unknown.
+    """
+    if version.rights_id is None:
+        return ()
+    events = await store.audit.list_for(project_id, version.id)
+    event = next((item for item in events if item.id == version.rights_id), None)
+    if event is None:
+        return ()
+    try:
+        reason = json.loads(event.reason)
+    except (TypeError, json.JSONDecodeError):
+        return ()
+    metadata_digest = reason.get("metadata_digest") if isinstance(reason, dict) else None
+    if not isinstance(metadata_digest, str):
+        return ()
+    try:
+        payload = await store.artifacts.get(
+            ArtifactRef(digest=metadata_digest, size=0, content_type="application/json")
+        )
+    except FileNotFoundError:
+        return ()
+    try:
+        document = json.loads(payload)
+    except json.JSONDecodeError:
+        return ()
+    entries = document.get("rights", ()) if isinstance(document, dict) else ()
+    records: list[RightsRecord] = []
+    for entry in entries:
+        try:
+            records.append(
+                RightsRecord(
+                    use=RightsUse(entry["use"]),
+                    decision=RightsDecision(entry["decision"]),
+                    basis=str(entry["basis"]),
+                    checked_at=datetime.fromisoformat(entry["checked_at"]),
+                    responsible_role=str(entry["responsible_role"]),
+                )
+            )
+        except (KeyError, TypeError, ValueError):
+            continue
+    return tuple(records)
+
+
+def _rights_blocker(records: tuple[RightsRecord, ...]) -> str | None:
+    """First implied use that is not explicitly allowed, as ``use:decision``."""
+    for use in SNAPSHOT_USES:
+        decision = RightsDecision.UNKNOWN
+        for record in records:
+            if record.use == use:
+                decision = record.decision
+                break
+        if decision is not RightsDecision.ALLOWED:
+            return f"{use.value}:{decision.value}"
+    return None
 
 
 async def _seal_snapshot(
     *,
     store: Store,
-    session: AsyncSession | None,
     project_id: uuid.UUID,
     actor: str,
     body: SnapshotRequest,
     cutoff: datetime | None,
 ) -> SnapshotResponse:
     entity_types, id_filter = _parse_filters(body.filters)
+    collected = await _collect_records(store, project_id, entity_types)
+
     record_hashes: dict[str, str] = {}
     by_type: dict[str, int] = {}
     excluded_post_cutoff = 0
     excluded_unavailable = 0
     excluded_by_filter = 0
+    excluded_ineligible_state = 0
+    excluded_rights: dict[str, int] = {}
+    excluded_versions: set[uuid.UUID] = set()
+    excluded_version_blocked = 0
 
-    async for name, record in _iter_records(store, project_id, entity_types, session):
+    def time_eligible(record: MutableRecord) -> bool:
+        nonlocal excluded_unavailable, excluded_post_cutoff
+        if cutoff is None:
+            return True
+        public_time = record_public_time(record)
+        if public_time is None:
+            excluded_unavailable += 1
+            return False
+        if public_time > cutoff:
+            excluded_post_cutoff += 1
+            return False
+        return True
+
+    # Versions first: their eligibility and rights also gate derived records.
+    for name, record in collected:
+        if not isinstance(record, Version):
+            continue
         if id_filter is not None and record.id not in id_filter:
             excluded_by_filter += 1
             continue
-        public_time = record_public_time(record)
-        if cutoff is not None:
-            if public_time is None:
-                excluded_unavailable += 1
-                continue
-            if public_time > cutoff:
-                excluded_post_cutoff += 1
-                continue
+        if not time_eligible(record):
+            continue
+        if not benchmark_eligible([record]):
+            excluded_ineligible_state += 1
+            excluded_versions.add(record.id)
+            continue
+        blocker = _rights_blocker(await _version_rights(store, project_id, record))
+        if blocker is not None:
+            excluded_rights[blocker] = excluded_rights.get(blocker, 0) + 1
+            excluded_versions.add(record.id)
+            continue
+        record_hashes[str(record.id)] = record_hash(record)
+        by_type[name] = by_type.get(name, 0) + 1
+
+    for name, record in collected:
+        if isinstance(record, Version):
+            continue
+        if id_filter is not None and record.id not in id_filter:
+            excluded_by_filter += 1
+            continue
+        if not time_eligible(record):
+            continue
+        if getattr(record, "version_id", None) in excluded_versions:
+            excluded_version_blocked += 1
+            continue
         record_hashes[str(record.id)] = record_hash(record)
         by_type[name] = by_type.get(name, 0) + 1
 
@@ -249,11 +352,20 @@ async def _seal_snapshot(
         manifest_digest=digest,
         sealed_at=sealed_at,
     )
-    if session is not None:
-        writer = cast(SessionScopedRepository, store.snapshots)
-        await writer.create_in_session(session, snapshot)
-    else:
-        await store.snapshots.create(snapshot)
+    await store.snapshots.create(snapshot)
+    await store.audit.append(
+        AuditEvent(
+            project_id=project_id,
+            actor=actor,
+            provenance=Provenance(source="api.snapshots"),
+            entity_type="Snapshot",
+            entity_id=snapshot.id,
+            prior_revision=0,
+            operation="snapshot.sealed",
+            reason=f"manifest:{digest}",
+            correlation_id=current_correlation_id() or uuid.uuid4(),
+        )
+    )
 
     return SnapshotResponse(
         snapshot_id=snapshot.id,
@@ -267,6 +379,9 @@ async def _seal_snapshot(
             "excluded_post_cutoff": excluded_post_cutoff,
             "excluded_unavailable": excluded_unavailable,
             "excluded_by_filter": excluded_by_filter,
+            "excluded_ineligible_state": excluded_ineligible_state,
+            "excluded_rights": excluded_rights,
+            "excluded_version_blocked": excluded_version_blocked,
         },
     )
 
@@ -275,7 +390,6 @@ async def _seal_snapshot(
 async def create_snapshot(
     project_id: uuid.UUID,
     body: SnapshotRequest,
-    correlation_id: CorrelationDep,
     actor: ActorDep,
     role: RoleDep,
     idempotency_key: IdempotencyKeyDep,
@@ -288,52 +402,25 @@ async def create_snapshot(
             "cutoff_required", "historical replay requires a cutoff", field="cutoff"
         )
     request_digest = _request_digest(project_id, body, cutoff)
+    record = IdempotencyRecord(
+        project_id=project_id,
+        key=idempotency_key,
+        request_digest=request_digest,
+        response={},
+    )
 
-    with correlation_scope(correlation_id):
-        run_once = getattr(store.idempotency, "run_once", None)
-        if run_once is not None:
-
-            async def action(session: AsyncSession) -> dict[str, Any]:
-                response = await _seal_snapshot(
-                    store=store,
-                    session=session,
-                    project_id=project_id,
-                    actor=actor,
-                    body=body,
-                    cutoff=cutoff,
-                )
-                return response.model_dump(mode="json")
-
-            stored = await run_once(project_id, idempotency_key, request_digest, action)
-            return SnapshotResponse.model_validate(stored)
-
-        existing = await store.idempotency.get(project_id, idempotency_key)
-        if existing is not None:
-            if existing.request_digest != request_digest:
-                raise Conflict(
-                    "idempotency_conflict",
-                    "Idempotency-Key was reused with a different request",
-                    field="Idempotency-Key",
-                )
-            return SnapshotResponse.model_validate(existing.response)
-
+    async def action() -> dict[str, object]:
         response = await _seal_snapshot(
             store=store,
-            session=None,
             project_id=project_id,
             actor=actor,
             body=body,
             cutoff=cutoff,
         )
-        await store.idempotency.put(
-            IdempotencyRecord(
-                project_id=project_id,
-                key=idempotency_key,
-                request_digest=request_digest,
-                response=response.model_dump(mode="json"),
-            )
-        )
-        return response
+        return response.model_dump(mode="json")
+
+    stored = await store.idempotency.run_once(record, action)
+    return SnapshotResponse.model_validate(stored)
 
 
 @router.get("/audit/{entity_id}")
