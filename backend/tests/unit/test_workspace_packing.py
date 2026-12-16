@@ -166,6 +166,21 @@ def test_fill_spreads_across_underrepresented_mechanisms_over_raw_relevance() ->
     assert request.manifest.order == ("a1", "b1", "a2")
 
 
+def test_bridge_group_credits_all_of_its_mechanisms_in_balancing() -> None:
+    packer = ContextPacker()
+    a1 = _item("a1", "x" * 10, mechanism="A", relevance=0.9)
+    b1 = _item("b1", "x" * 10, mechanism="B", relevance=0.8)
+    bridge_claim = _item("bridge-claim", "x" * 10, group_id="bridge", mechanism="A", relevance=0.5)
+    bridge_peer = _item(
+        "bridge-crit", "x" * 10, group_id="bridge", mechanism="B", relevance=0.5
+    )
+    c1 = _item("c1", "x" * 10, mechanism="C", relevance=0.1)
+
+    (request,) = _pack(packer, [a1, b1, bridge_claim, bridge_peer, c1])
+
+    assert request.manifest.order == ("a1", "b1", "c1", "bridge-claim", "bridge-crit")
+
+
 def test_over_limit_partitions_by_mechanism_and_marks_every_request() -> None:
     packer = ContextPacker()
     items = [
@@ -194,9 +209,9 @@ def test_bridge_group_overlaps_every_partition_and_merges_by_stable_id() -> None
     bridge_objection = _item(
         "bridge-crit", "o" * 20, group_id="bridge", mechanism="B", kind="objection"
     )
-    a_only = _item("a-only", "a" * 60, mechanism="A")
-    b_only = _item("b-only", "b" * 60, mechanism="B")
-    bridge_limit = _request_tokens(packer, [bridge_claim, bridge_objection])
+    a_only = _item("a-only", "a" * 10, mechanism="A")
+    b_only = _item("b-only", "b" * 10, mechanism="B")
+    bridge_limit = _request_tokens(packer, [bridge_claim, bridge_objection, a_only])
 
     requests = _pack(packer, [bridge_claim, bridge_objection, a_only, b_only], bridge_limit)
 
@@ -207,7 +222,51 @@ def test_bridge_group_overlaps_every_partition_and_merges_by_stable_id() -> None
     assert merged.included_ids.count("bridge-claim") == 1
     assert merged.partitioned is True
     assert merged.token_count == sum(r.manifest.token_count for r in requests)
-    assert set(merged.omitted_ids) == {"a-only", "b-only"}
+
+
+def test_merged_token_count_counts_bridge_groups_once() -> None:
+    packer = ContextPacker()
+    bridge_claim = _item("bridge-claim", "c" * 20, group_id="bridge", mechanism="A")
+    bridge_objection = _item(
+        "bridge-crit", "o" * 20, group_id="bridge", mechanism="B", kind="objection"
+    )
+    a_only = _item("a-only", "a" * 10, mechanism="A")
+    b_only = _item("b-only", "b" * 10, mechanism="B")
+    items = [bridge_claim, bridge_objection, a_only, b_only]
+    bridge_limit = _request_tokens(packer, [bridge_claim, bridge_objection, a_only])
+
+    requests = _pack(packer, items, bridge_limit)
+    merged = merge_manifests(requests, items, COUNTER)
+
+    assert merged.token_count == _request_tokens(packer, items)
+    assert merged.token_count < sum(request.manifest.token_count for request in requests)
+
+
+def test_empty_partition_requests_are_not_emitted() -> None:
+    packer = ContextPacker()
+    a = _item("a1", "x" * 100, mechanism="A")
+    b = _item("b1", "y" * 100, mechanism="B")
+    tiny_limit = _request_tokens(packer, []) + 10
+
+    requests = _pack(packer, [a, b], tiny_limit)
+
+    assert len(requests) == 1
+    assert requests[0].manifest.included_ids == ()
+    merged = merge_manifests(requests)
+    assert set(merged.omitted_ids) == {"a1", "b1"}
+
+
+def test_a_partition_with_no_local_evidence_folds_into_a_kept_one() -> None:
+    packer = ContextPacker()
+    a = _item("a1", "x" * 10, mechanism="A")
+    b = _item("b1", "y" * 200, mechanism="B")
+    one_item_limit = _request_tokens(packer, [a])
+
+    requests = _pack(packer, [a, b], one_item_limit)
+
+    assert len(requests) == 1
+    assert requests[0].manifest.included_ids == ("a1",)
+    assert "b1" in merge_manifests(requests).omitted_ids
 
 
 def test_a_single_mandatory_item_over_the_limit_raises_a_clear_error() -> None:

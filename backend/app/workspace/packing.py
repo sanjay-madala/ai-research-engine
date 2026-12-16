@@ -21,7 +21,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 from app.workspace.base import (
     EvidenceItem,
@@ -50,7 +50,6 @@ class _Group:
     items: tuple[EvidenceItem, ...]
     relevance: float
     mandatory: bool
-    mechanism: str | None
     mechanisms: frozenset[str]
     position: int
 
@@ -68,15 +67,14 @@ def _group_items(items: Sequence[EvidenceItem]) -> tuple[_Group, ...]:
     groups: list[_Group] = []
     for position, key in enumerate(order):
         members = tuple(buckets[key])
-        mechanisms = frozenset(item.mechanism or UNASSIGNED_MECHANISM for item in members)
-        group_mechanism = members[0].mechanism if len(mechanisms) == 1 else None
         groups.append(
             _Group(
                 items=members,
                 relevance=max(item.relevance for item in members),
                 mandatory=any(item.mandatory for item in members),
-                mechanism=group_mechanism,
-                mechanisms=mechanisms,
+                mechanisms=frozenset(
+                    item.mechanism or UNASSIGNED_MECHANISM for item in members
+                ),
                 position=position,
             )
         )
@@ -120,16 +118,18 @@ class ContextPacker:
         if not single.manifest.omitted_ids:
             return (single,)
 
-        return tuple(
-            self._pack_groups(
-                [group for group in groups if key in group.mechanisms or group.mandatory],
-                limits,
-                counter,
-                model,
-                prompt_version,
-                partitioned=True,
+        return _without_redundant_requests(
+            tuple(
+                self._pack_groups(
+                    [group for group in groups if key in group.mechanisms or group.mandatory],
+                    limits,
+                    counter,
+                    model,
+                    prompt_version,
+                    partitioned=True,
+                )
+                for key in _partition_keys(items)
             )
-            for key in _partition_keys(items)
         )
 
     def _validate(self, items: Sequence[EvidenceItem], limits: PackingLimits) -> None:
@@ -172,7 +172,7 @@ class ContextPacker:
             best = min(
                 remaining,
                 key=lambda group: (
-                    represented[group.mechanism or UNASSIGNED_MECHANISM],
+                    min(represented[mechanism] for mechanism in group.mechanisms),
                     -group.relevance,
                     group.position,
                 ),
@@ -252,34 +252,97 @@ class ContextPacker:
     def _render(
         self, items: Sequence[EvidenceItem], model: str, prompt_version: str
     ) -> str:
-        tools = json.dumps(
-            [dict(schema) for schema in self.tool_schemas],
-            sort_keys=True,
-            separators=(",", ":"),
-        )
-        lines = [
-            f'<request model="{_attr(model)}" prompt_version="{_attr(prompt_version)}">',
-            f"<tools>{tools}</tools>",
-        ]
-        for item in items:
-            attrs = [f'id="{_attr(item.id)}"', f'kind="{_attr(item.kind)}"']
-            if item.group_id is not None:
-                attrs.append(f'group="{_attr(item.group_id)}"')
-            if item.mechanism is not None:
-                attrs.append(f'mechanism="{_attr(item.mechanism)}"')
-            lines.append(f"<evidence {' '.join(attrs)}>")
-            lines.append(item.text)
-            lines.append("</evidence>")
-        lines.append("</request>")
-        return "\n".join(lines)
+        return render_request(items, model, prompt_version, self.tool_schemas)
 
 
-def merge_manifests(requests: Sequence[PackedRequest]) -> PackingManifest:
+def render_request(
+    items: Sequence[EvidenceItem],
+    model: str,
+    prompt_version: str,
+    tool_schemas: Sequence[Mapping[str, object]] = (),
+) -> str:
+    """The exact serialized request whose bytes are tokenized and counted."""
+    tools = json.dumps(
+        [dict(schema) for schema in tool_schemas],
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    lines = [
+        f'<request model="{_attr(model)}" prompt_version="{_attr(prompt_version)}">',
+        f"<tools>{tools}</tools>",
+    ]
+    for item in items:
+        attrs = [f'id="{_attr(item.id)}"', f'kind="{_attr(item.kind)}"']
+        if item.group_id is not None:
+            attrs.append(f'group="{_attr(item.group_id)}"')
+        if item.mechanism is not None:
+            attrs.append(f'mechanism="{_attr(item.mechanism)}"')
+        lines.append(f"<evidence {' '.join(attrs)}>")
+        lines.append(item.text)
+        lines.append("</evidence>")
+    lines.append("</request>")
+    return "\n".join(lines)
+
+
+def _fold(target: PackedRequest, dropped: PackedRequest) -> PackedRequest:
+    """Keep the target request and carry the dropped manifest's IDs into it."""
+    omitted = list(target.manifest.omitted_ids)
+    seen = set(omitted)
+    for item_id in dropped.manifest.omitted_ids:
+        if item_id not in seen:
+            seen.add(item_id)
+            omitted.append(item_id)
+    return replace(target, manifest=replace(target.manifest, omitted_ids=tuple(omitted)))
+
+
+def _without_redundant_requests(
+    requests: Sequence[PackedRequest],
+) -> tuple[PackedRequest, ...]:
+    """Drop requests that add no context, folding their manifests into a kept one.
+
+    A request whose included IDs are already covered by another request is pure
+    duplicated overhead. Empty partitions are folded too; when every partition
+    is empty, one folded request is kept so the omitted IDs stay accounted for.
+    """
+    non_empty = [request for request in requests if request.manifest.included_ids]
+    empty = [request for request in requests if not request.manifest.included_ids]
+
+    kept: list[PackedRequest] = []
+    for request in sorted(non_empty, key=lambda entry: len(entry.manifest.included_ids)):
+        included = set(request.manifest.included_ids)
+        for index, existing in enumerate(kept):
+            if included <= set(existing.manifest.included_ids):
+                kept[index] = _fold(existing, request)
+                break
+        else:
+            kept.append(request)
+
+    if not kept:
+        folded = requests[0]
+        for request in requests[1:]:
+            folded = _fold(folded, request)
+        return (folded,)
+
+    for request in empty:
+        kept[0] = _fold(kept[0], request)
+    return tuple(kept)
+
+
+def merge_manifests(
+    requests: Sequence[PackedRequest],
+    items: Sequence[EvidenceItem] = (),
+    counter: TokenCounter | None = None,
+) -> PackingManifest:
     """Merge partitioned manifests by stable ID for the caller.
 
     An ID included by any partition is included once; an ID is omitted only if
-    every partition that considered it omitted it. The token count is the sum
-    of the requests actually sent.
+    every partition that considered it omitted it.
+
+    With a ``counter`` (and the packed ``items``) ``token_count`` is the
+    unique-context size: the merged included items are rendered once and
+    counted, so bridge groups repeated across partitions are not double
+    counted. Without one it is the total tokens actually sent across the
+    requests.
     """
     if not requests:
         raise PackingError("no packed requests to merge")
@@ -299,11 +362,27 @@ def merge_manifests(requests: Sequence[PackedRequest]) -> PackingManifest:
                 omitted.append(item_id)
 
     first = requests[0].manifest
+    if counter is None:
+        token_count = sum(request.manifest.token_count for request in requests)
+    else:
+        by_id = {item.id: item for item in items}
+        missing = sorted(item_id for item_id in included if item_id not in by_id)
+        if missing:
+            raise PackingError(
+                f"cannot count merged context without items for: {', '.join(missing)}"
+            )
+        token_count = counter.count(
+            render_request(
+                [by_id[item_id] for item_id in included],
+                first.model,
+                first.prompt_version,
+            )
+        )
     return PackingManifest(
         included_ids=tuple(included),
         omitted_ids=tuple(item_id for item_id in omitted if item_id not in seen),
         order=tuple(included),
-        token_count=sum(request.manifest.token_count for request in requests),
+        token_count=token_count,
         model=first.model,
         prompt_version=first.prompt_version,
         partitioned=any(request.manifest.partitioned for request in requests),

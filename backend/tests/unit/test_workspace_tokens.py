@@ -93,6 +93,18 @@ def test_tiktoken_counter_refuses_to_pose_as_exact_when_missing() -> None:
         TiktokenCounter()
 
 
+@pytest.mark.skipif(TIKTOKEN_INSTALLED, reason="tiktoken is installed")
+def test_registry_claims_no_exact_tokenizer_without_tiktoken() -> None:
+    assert all(
+        registration.kind == "heuristic" for registration in registered_tokenizers()
+    )
+
+
+@pytest.mark.skipif(not TIKTOKEN_INSTALLED, reason="tiktoken is not installed")
+def test_registry_lists_tiktoken_as_exact_when_installed() -> None:
+    assert any(registration.kind == "exact" for registration in registered_tokenizers())
+
+
 @pytest.mark.skipif(not TIKTOKEN_INSTALLED, reason="tiktoken is not installed")
 def test_tiktoken_counter_registers_the_exact_encoding_name() -> None:
     counter = TiktokenCounter(encoding_name="cl100k_base")
