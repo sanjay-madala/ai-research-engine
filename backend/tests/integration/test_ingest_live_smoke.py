@@ -11,7 +11,7 @@ import os
 import pytest
 
 from app.ingest.arxiv import ArxivAdapter
-from app.ingest.http import LiveSourceSettings
+from app.ingest.http import LiveSourceSettings, RateLimit
 from app.ingest.http_client import HttpxFetcher
 from app.ingest.openalex import OpenAlexAdapter
 
@@ -26,7 +26,10 @@ pytestmark = [
 
 async def test_arxiv_live_fetch_resolves_a_specific_version() -> None:
     settings = LiveSourceSettings.from_env()
-    fetcher = HttpxFetcher(settings)
+    fetcher = HttpxFetcher(
+        settings,
+        rate_limits={"export.arxiv.org": RateLimit(requests_per_second=1 / 3, burst=1)},
+    )
     adapter = ArxivAdapter(None, fetcher=fetcher, settings=settings)
     try:
         raw = await adapter.fetch_version("1706.03762", "v1")
@@ -44,8 +47,16 @@ async def test_arxiv_live_fetch_resolves_a_specific_version() -> None:
 
 def test_openalex_live_title_lookup_records_the_query() -> None:
     settings = LiveSourceSettings.from_env()
-    fetcher = HttpxFetcher(settings)
-    adapter = OpenAlexAdapter(None, fetcher=fetcher, settings=settings, mailto="curator@example.org")
+    fetcher = HttpxFetcher(
+        settings,
+        rate_limits={"api.openalex.org": RateLimit(requests_per_second=10.0, burst=5)},
+    )
+    adapter = OpenAlexAdapter(
+        None,
+        fetcher=fetcher,
+        settings=settings,
+        mailto=os.environ.get("SL_CONTACT_EMAIL"),
+    )
     try:
         match = adapter.lookup(title="Attention is all you need")
     finally:
