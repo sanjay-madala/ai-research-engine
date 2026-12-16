@@ -9,6 +9,7 @@ export type Route =
   | { name: 'candidates' }
   | { name: 'brief'; candidateId: string }
   | { name: 'claim'; claimId: string }
+  | { name: 'analysis' }
   | { name: 'not_found'; path: string }
 
 const ROUTE_EVENT = 'secondlook:route'
@@ -27,6 +28,7 @@ export function matchRoute(pathname: string): Route {
   if (parts.length === 2 && parts[0] === 'claims') {
     return { name: 'claim', claimId: decodeURIComponent(parts[1]) }
   }
+  if (parts.length === 1 && parts[0] === 'analysis') return { name: 'analysis' }
   return { name: 'not_found', path: pathname }
 }
 
