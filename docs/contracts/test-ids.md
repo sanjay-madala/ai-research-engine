@@ -44,3 +44,18 @@ adding ids mid-build is a contract change.
 - `empty-state-no_access`
 - `empty-state-unfinished_search`
 - `empty-state-no_viable_proposal`
+
+## Analysis workspace
+
+- `analysis-explorer`
+- `analysis-search-input`
+- `analysis-year-filter`
+- `analysis-code-filter`
+- `analysis-result-row-{rank}`
+- `analysis-dossier-viewer`
+- `qa-panel`
+- `qa-question-input`
+- `qa-submit`
+- `qa-answer`
+- `qa-evidence-{rank}`
+- `qa-status-evidence_only`

@@ -45,3 +45,21 @@ spec days 41–90 and are out of slice 1.
 - `POST /snapshots` in `historical_replay` mode requires a cutoff; the manifest digest covers permitted record IDs and their hashes.
 - Candidates carry `band`, `abstain_reason` and `confidence_low`/`confidence_high` (the score range for disputed factors). The brief renders estimated hours and spend ceiling as "pending protocol draft" when no protocol exists; never invent those numbers.
 - `official_decision` is the venue decision string for the claim's version, `replies` are author responses linked to the claim's objections, and `version_differences` carry the claim-level classification per related version (spec §6.2).
+
+## Analysis workspace (slice A1)
+
+Reads exported analysis artefacts from `SL_ANALYSIS_DIR` (default `../scratch/analysis-all`, containing `report.json` and `dossier-<rank>-<forum>.md` files). Read-only except the QA ledger reservation.
+
+| Method and path | Input | Response |
+|---|---|---|
+| GET `/analysis/report` | – | `{"report": <report.json content>}` |
+| GET `/analysis/dossiers` | query `query, year, code, cursor, limit=50` | `{"items": [{"rank", "forum", "title", "year", "weight", "codes": ["BASE", ...], "snippet"}], "next_cursor": str \| null, "facets": {"years": {"2025": 136}, "codes": {"BASE": 812}}} ` |
+| GET `/analysis/dossiers/{rank}` | – | `{"rank", "forum", "markdown"}` or 404 `not_found` |
+| POST `/analysis/qa` | `{"question", "max_context_items": 8, "max_cost_usd"}` | `{"status": "answered" \| "evidence_only", "answer": str \| null, "reason": str \| null, "evidence": [{"rank", "forum", "title", "excerpt"}], "usage": {"input_tokens", "output_tokens", "cost_usd"} \| null}` |
+
+Behaviour:
+- Search is case-insensitive token matching over the dossier title and body; `year` and `code` are exact filters; results are ordered by rank ascending; pagination uses the rank as the cursor.
+- QA selects at most `max_context_items` dossiers by search score, packs them with the workspace packer (`app/workspace/packing.py`), and:
+  - with `SL_MODEL_API_KEY` set: reserves `max_cost_usd` through the ledger, calls the model gateway, settles actual usage, returns `status="answered"` with an answer whose cited dossier references are verified against the evidence (`verify_references`);
+  - without a key: returns `status="evidence_only"`, `reason="model_gateway_unavailable"`, the packed evidence and no usage. Never fabricate an answer.
+- A missing or empty question is 422 `invalid_question`; exceeding the ledger ceiling is 409 `budget_conflict`.
