@@ -52,7 +52,7 @@ describe('QAPanel', () => {
       'Dossier 1 [1] reports calibration holds after recalibration.',
     )
     const [url, init] = fetchMock.mock.calls[0]
-    expect(new URL(String(url)).pathname).toBe(`/projects/${DEFAULT_ANALYSIS_PROJECT_ID}/analysis/qa`)
+    expect(new URL(String(url)).pathname).toBe(`/v1/projects/${DEFAULT_ANALYSIS_PROJECT_ID}/analysis/qa`)
     expect(init?.method).toBe('POST')
     expect(JSON.parse(String(init?.body))).toMatchObject({
       question: 'Does calibration hold after recalibration?',

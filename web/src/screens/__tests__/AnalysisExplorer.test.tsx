@@ -89,7 +89,7 @@ describe('AnalysisExplorer', () => {
 
     await waitFor(() => {
       const url = lastRequestUrl(fetchMock)
-      expect(url.pathname).toBe(`/projects/${DEFAULT_ANALYSIS_PROJECT_ID}/analysis/dossiers`)
+      expect(url.pathname).toBe(`/v1/projects/${DEFAULT_ANALYSIS_PROJECT_ID}/analysis/dossiers`)
       expect(url.searchParams.get('query')).toBe('calibration')
       expect(url.searchParams.get('year')).toBe('2025')
       expect(url.searchParams.get('code')).toBe('BASE')
@@ -99,7 +99,7 @@ describe('AnalysisExplorer', () => {
   it('opens the dossier viewer with the markdown for the clicked row', async () => {
     stubFetch((url) => {
       const parsed = new URL(url)
-      if (parsed.pathname === `/projects/${DEFAULT_ANALYSIS_PROJECT_ID}/analysis/dossiers/1`) {
+      if (parsed.pathname === `/v1/projects/${DEFAULT_ANALYSIS_PROJECT_ID}/analysis/dossiers/1`) {
         return jsonResponse({
           rank: 1,
           forum: 'ICLR',

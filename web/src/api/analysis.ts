@@ -126,7 +126,7 @@ export function createAnalysisApi(
     options.projectId && options.projectId.trim() !== ''
       ? options.projectId.trim()
       : DEFAULT_ANALYSIS_PROJECT_ID
-  const projectPath = `/projects/${encodeURIComponent(projectId)}`
+  const projectPath = `/v1/projects/${encodeURIComponent(projectId)}`
   const fetchImpl: typeof fetch =
     options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init))
 
