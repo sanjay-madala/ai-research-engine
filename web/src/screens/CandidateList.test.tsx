@@ -52,13 +52,13 @@ describe('CandidateList', () => {
     )
   })
 
-  it('derives the band from the score when absent and shows an explicit abstention reason', async () => {
+  it('renders the band and abstention reason exactly as the API sends them', async () => {
     stubFetch(() =>
       jsonResponse(
         listResponse([
           makeCandidate({
-            band: undefined,
-            score: 60,
+            score: 90,
+            band: 'archive',
             status: 'deferred',
             abstain_reason: 'Waiting for a rights decision',
           }),
@@ -67,11 +67,31 @@ describe('CandidateList', () => {
     )
     render(<CandidateList api={client()} projectId={PROJECT_ID} />)
 
-    expect(await screen.findByTestId(`candidate-band-${CANDIDATE_ID}`)).toHaveTextContent(
-      'More evidence',
-    )
+    expect(await screen.findByTestId(`candidate-band-${CANDIDATE_ID}`)).toHaveTextContent('Archive')
     expect(screen.getByTestId(`candidate-abstain-reason-${CANDIDATE_ID}`)).toHaveTextContent(
       'Waiting for a rights decision',
+    )
+  })
+
+  it('does not derive a band from the score when the API sends null', async () => {
+    stubFetch(() =>
+      jsonResponse(listResponse([makeCandidate({ score: 90, band: null })])),
+    )
+    render(<CandidateList api={client()} projectId={PROJECT_ID} />)
+
+    expect(await screen.findByTestId(`candidate-band-${CANDIDATE_ID}`)).toHaveTextContent('–')
+  })
+
+  it('does not invent an abstention reason from the status', async () => {
+    stubFetch(() =>
+      jsonResponse(
+        listResponse([makeCandidate({ status: 'deferred', abstain_reason: null })]),
+      ),
+    )
+    render(<CandidateList api={client()} projectId={PROJECT_ID} />)
+
+    expect(await screen.findByTestId(`candidate-abstain-reason-${CANDIDATE_ID}`)).toHaveTextContent(
+      'None',
     )
   })
 

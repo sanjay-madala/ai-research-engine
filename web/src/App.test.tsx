@@ -9,7 +9,7 @@ import {
   SNAPSHOT_ID,
   jsonResponse,
   makeCandidate,
-  makeClaim,
+  makeEvidenceResponse,
   stubFetch,
 } from './test/fixtures'
 
@@ -45,9 +45,7 @@ describe('App routing', () => {
   })
 
   it('renders the claim viewer route', async () => {
-    stubFetch(() =>
-      jsonResponse({ claim: makeClaim(), supporting: [], opposing: [], objections: [] }),
-    )
+    stubFetch(() => jsonResponse(makeEvidenceResponse()))
     renderAt(`/claims/${CLAIM_ID}`)
 
     expect(await screen.findByTestId('claim-viewer')).toBeInTheDocument()

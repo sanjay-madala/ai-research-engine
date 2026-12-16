@@ -1,6 +1,6 @@
 import { useId } from 'react'
 import { isForbidden } from '../api/client'
-import type { ClaimEvidenceResponse, Criticism, CriticismReply, EvidenceSpan } from '../api/types'
+import type { Criticism, EvidenceSpan, VersionDifference } from '../api/types'
 import { EmptyState } from '../components/EmptyState'
 import { ErrorPanel } from '../components/ErrorPanel'
 import { Loading } from '../components/Loading'
@@ -51,16 +51,15 @@ function ReplyContent({
   replies,
 }: {
   objection: Criticism
-  replies: CriticismReply[]
+  replies: Criticism[]
 }) {
-  const matching = replies.filter((reply) => reply.criticism_id === objection.id)
+  const matching = replies.filter((reply) => objection.response_ids.includes(reply.id))
   if (matching.length > 0) {
     return (
       <ul>
         {matching.map((reply) => (
           <li key={reply.id}>
-            {reply.text}
-            {reply.author ? <span className="muted"> — {reply.author}</span> : null}
+            <StatusBadge meta={objectionStatus(reply.current_status)} /> {reply.source_note}
           </li>
         ))}
       </ul>
@@ -85,7 +84,7 @@ function ObjectionTable({
   replies,
 }: {
   objections: Criticism[]
-  replies: CriticismReply[]
+  replies: Criticism[]
 }) {
   if (objections.length === 0) {
     return (
@@ -135,11 +134,7 @@ function ObjectionTable({
   )
 }
 
-function VersionDifferences({
-  differences,
-}: {
-  differences: NonNullable<ClaimEvidenceResponse['version_differences']>
-}) {
+function VersionDifferences({ differences }: { differences: VersionDifference[] }) {
   const headingId = useId()
   if (differences.length === 0) return null
   return (
@@ -153,22 +148,8 @@ function VersionDifferences({
             className="version-diff"
           >
             <p>
-              <StatusBadge meta={versionDiffStatus(difference.status)} />{' '}
-              {difference.explanation}
-              {difference.remains_open ? (
-                <span className="muted"> · remains open</span>
-              ) : null}
+              <StatusBadge meta={versionDiffStatus(difference.status)} /> {difference.summary}
             </p>
-            {difference.field_differences && difference.field_differences.length > 0 ? (
-              <ul className="version-diff__fields">
-                {difference.field_differences.map((field) => (
-                  <li key={field.field}>
-                    <strong>{field.field}</strong>: {field.earlier ?? '∅'} → {field.later ?? '∅'} (
-                    {field.kind})
-                  </li>
-                ))}
-              </ul>
-            ) : null}
           </li>
         ))}
       </ul>
@@ -210,7 +191,7 @@ export function ClaimViewer({
   const hasEvidence =
     data.supporting.length > 0 || data.opposing.length > 0 || data.objections.length > 0
   const searchComplete = data.search_complete !== false
-  const replies = data.replies ?? []
+  const replies = data.replies
 
   return (
     <article className="screen claim-viewer" data-testid="claim-viewer" aria-labelledby="claim-heading">
@@ -233,16 +214,10 @@ export function ClaimViewer({
         aria-labelledby="official-decision-heading"
       >
         <h2 id="official-decision-heading">Official decision</h2>
-        {data.official_decision ? (
-          <>
-            <p className="official-decision__verdict">{data.official_decision.decision}</p>
-            {data.official_decision.rationale ? <p>{data.official_decision.rationale}</p> : null}
-            {data.official_decision.source ? (
-              <p className="muted">Source: {data.official_decision.source}</p>
-            ) : null}
-          </>
+        {data.official_decision !== null ? (
+          <p className="official-decision__verdict">{data.official_decision}</p>
         ) : (
-          <p className="muted">Not reported for this claim.</p>
+          <p className="muted">No decision available.</p>
         )}
       </section>
 
@@ -265,7 +240,7 @@ export function ClaimViewer({
         </>
       )}
 
-      <VersionDifferences differences={data.version_differences ?? []} />
+      <VersionDifferences differences={data.version_differences} />
     </article>
   )
 }

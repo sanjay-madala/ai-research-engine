@@ -5,10 +5,11 @@
  * Field names stay snake_case because the backend serialises Pydantic models
  * with `model_dump(mode="json")`.
  *
- * Optional fields marked "UI extension" are additive presentation data the API
- * may include (see backend/app/discovery/brief.py and the lineage reports).
- * Screens render them when present and fall back to the core record fields
- * when they are absent; nothing is invented client-side.
+ * Optional fields marked "UI extension" are additive presentation data that
+ * is not guaranteed by the contract yet (the assembled decision brief and the
+ * search-completeness flag). Screens render them when present and fall back to
+ * the core record fields when they are absent; nothing is invented client-side.
+ * Everything else is guaranteed by the R12 amendment (docs/contracts/decisions.md).
  */
 
 export type Uuid = string
@@ -90,6 +91,15 @@ export type ScoreFactor =
 
 export type ScoreBand = 'panel_review' | 'more_evidence' | 'archive'
 
+export type VersionClaimStatus =
+  | 'retained'
+  | 'narrowed'
+  | 'extended'
+  | 'corrected'
+  | 'contradicted'
+  | 'absent'
+  | 'uncertain'
+
 export type ClaimType =
   | 'observation'
   | 'conjecture'
@@ -115,7 +125,6 @@ export interface CandidateBrief {
   disproof_criterion: string
   estimated_hours: number
   spend_ceiling_usd: number
-  confidence_limits: [number, number] | null
   source_links: string[]
   score_display?: string | null
 }
@@ -133,11 +142,11 @@ export interface Candidate extends RecordEnvelope {
   nearest_work_ids: Uuid[]
   score_factors: Partial<Record<ScoreFactor, number | null>>
   score: number | null
+  band: ScoreBand | null
+  abstain_reason: string | null
+  confidence_low: number | null
+  confidence_high: number | null
   status: CandidateStatus
-  /** UI extension: band computed by the ranking pipeline. */
-  band?: ScoreBand | null
-  /** UI extension: explicit reason when the candidate abstains. */
-  abstain_reason?: string | null
   /** UI extension: assembled decision brief for this candidate. */
   brief?: CandidateBrief | null
 }
@@ -195,40 +204,11 @@ export interface Criticism extends RecordEnvelope {
   evidence_ids: Uuid[]
 }
 
-/** UI extension: the venue's official decision on the claim's source. */
-export interface OfficialDecision {
-  decision: string
-  rationale?: string | null
-  source?: string | null
-}
-
-/** UI extension: an author/curator reply to an objection. */
-export interface CriticismReply {
-  id: Uuid
-  criticism_id: Uuid
-  text: string
-  author?: string | null
-  created_at?: IsoTimestamp | null
-}
-
-/** UI extension: a field-level difference between two claim versions. */
-export interface FieldDifference {
-  field: string
-  earlier: string | null
-  later: string | null
-  kind: 'added' | 'removed' | 'changed'
-}
-
-/** UI extension: one version-to-version claim difference report. */
+/** Claim-level difference between two versions of a work (spec §6.2). */
 export interface VersionDifference {
   version_id: Uuid
-  earlier_version_id?: Uuid | null
-  later_version_id?: Uuid | null
-  status: string
-  explanation: string
-  similarity?: number | null
-  remains_open?: boolean
-  field_differences?: FieldDifference[]
+  status: VersionClaimStatus
+  summary: string
 }
 
 export interface ClaimEvidenceResponse {
@@ -236,12 +216,9 @@ export interface ClaimEvidenceResponse {
   supporting: EvidenceSpan[]
   opposing: EvidenceSpan[]
   objections: Criticism[]
-  /** UI extension: official venue decision and rationale. */
-  official_decision?: OfficialDecision | null
-  /** UI extension: replies to objections. */
-  replies?: CriticismReply[]
-  /** UI extension: version-to-version differences for this claim. */
-  version_differences?: VersionDifference[]
+  official_decision: string | null
+  replies: Criticism[]
+  version_differences: VersionDifference[]
   /** UI extension: false while discovery has not finished for the snapshot. */
   search_complete?: boolean
 }

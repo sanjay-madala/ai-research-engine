@@ -2,9 +2,11 @@ import { vi } from 'vitest'
 import type {
   Candidate,
   Claim,
+  ClaimEvidenceResponse,
   Criticism,
   EvidenceSpan,
   Provenance,
+  VersionDifference,
 } from '../api/types'
 
 export const PROJECT_ID = '11111111-1111-4111-8111-111111111111'
@@ -14,6 +16,7 @@ export const CANDIDATE_ID = '44444444-4444-4444-8444-444444444441'
 export const SPAN_SUPPORTING_ID = '55555555-5555-4555-8555-555555555551'
 export const SPAN_OPPOSING_ID = '55555555-5555-4555-8555-555555555552'
 export const CRITICISM_ID = '66666666-6666-4666-8666-666666666661'
+export const REPLY_ID = '99999999-9999-4999-8999-999999999991'
 
 export function makeProvenance(overrides: Partial<Provenance> = {}): Provenance {
   return {
@@ -47,6 +50,10 @@ export function makeCandidate(overrides: Partial<Candidate> = {}): Candidate {
     nearest_work_ids: ['77777777-7777-4777-8777-777777777771'],
     score_factors: { importance: 4, evidence_quality: 3 },
     score: 78.5,
+    band: 'panel_review',
+    abstain_reason: null,
+    confidence_low: null,
+    confidence_high: null,
     status: 'shortlisted',
     ...overrides,
   }
@@ -116,6 +123,46 @@ export function makeCriticism(overrides: Partial<Criticism> = {}): Criticism {
     response_ids: [],
     current_status: 'unresolved',
     evidence_ids: [SPAN_OPPOSING_ID],
+    ...overrides,
+  }
+}
+
+export function makeReply(overrides: Partial<Criticism> = {}): Criticism {
+  return makeCriticism({
+    id: REPLY_ID,
+    actor: 'author@example.org',
+    speaker_type: 'author',
+    source_note: 'We re-ran the baseline with matched samples.',
+    taxonomy: ['STAT'],
+    current_status: 'addressed',
+    response_ids: [],
+    evidence_ids: [],
+    ...overrides,
+  })
+}
+
+export function makeVersionDifference(
+  overrides: Partial<VersionDifference> = {},
+): VersionDifference {
+  return {
+    version_id: '88888888-8888-4888-8888-888888888882',
+    status: 'narrowed',
+    summary: 'Scope narrowed to the 2019 cohort.',
+    ...overrides,
+  }
+}
+
+export function makeEvidenceResponse(
+  overrides: Partial<ClaimEvidenceResponse> = {},
+): ClaimEvidenceResponse {
+  return {
+    claim: makeClaim(),
+    supporting: [],
+    opposing: [],
+    objections: [],
+    official_decision: null,
+    replies: [],
+    version_differences: [],
     ...overrides,
   }
 }

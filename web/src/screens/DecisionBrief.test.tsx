@@ -30,7 +30,6 @@ const FULL_BRIEF: CandidateBrief = {
   disproof_criterion: 'The gain disappears with the original sensor mapping.',
   estimated_hours: 12,
   spend_ceiling_usd: 40,
-  confidence_limits: [72.5, 83.75],
   source_links: ['https://example.org/paper', `/claims/${CLAIM_ID}`],
 }
 
@@ -40,7 +39,13 @@ function renderBrief() {
 
 describe('DecisionBrief', () => {
   it('shows every required brief field from the candidate payload', async () => {
-    stubFetch(() => jsonResponse(listResponse([makeCandidate({ brief: FULL_BRIEF })])))
+    stubFetch(() =>
+      jsonResponse(
+        listResponse([
+          makeCandidate({ brief: FULL_BRIEF, confidence_low: 72.5, confidence_high: 83.75 }),
+        ]),
+      ),
+    )
     renderBrief()
 
     const brief = await screen.findByTestId('decision-brief')
@@ -87,10 +92,22 @@ describe('DecisionBrief', () => {
     expect(screen.getByTestId('brief-experiment')).toHaveTextContent(candidate.prediction)
     expect(screen.getByTestId('brief-experiment')).toHaveTextContent(candidate.primary_metric)
     expect(screen.getByTestId('brief-disproof')).toHaveTextContent(candidate.failure_condition)
-    expect(screen.getByTestId('brief-hours')).toHaveTextContent('Not reported')
-    expect(screen.getByTestId('brief-spend')).toHaveTextContent('Not reported')
+    expect(screen.getByTestId('brief-hours')).toHaveTextContent('Pending protocol draft')
+    expect(screen.getByTestId('brief-spend')).toHaveTextContent('Pending protocol draft')
     expect(screen.getByTestId('brief-confidence')).toHaveTextContent('Not estimated')
     expect(screen.getByTestId('brief-source-link-0')).toHaveAttribute('href', `/claims/${CLAIM_ID}`)
+  })
+
+  it('never invents a confidence limit when only one bound is present', async () => {
+    stubFetch(() =>
+      jsonResponse(
+        listResponse([makeCandidate({ confidence_low: 72.5, confidence_high: null })]),
+      ),
+    )
+    renderBrief()
+
+    await screen.findByTestId('decision-brief')
+    expect(screen.getByTestId('brief-confidence')).toHaveTextContent('Not estimated')
   })
 
   it('explains when the candidate id is not in the list payload', async () => {

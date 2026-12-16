@@ -7,13 +7,7 @@ import { ErrorPanel } from '../components/ErrorPanel'
 import { Link } from '../components/Link'
 import { Loading } from '../components/Loading'
 import { StatusBadge } from '../components/StatusBadge'
-import {
-  bandStatus,
-  candidateBand,
-  candidateStatus,
-  formatScore,
-  strategyLabel,
-} from '../lib/status'
+import { bandStatus, candidateStatus, formatScore, strategyLabel } from '../lib/status'
 import { useApiResource } from '../lib/useApiResource'
 import type { ScreenProps } from './CandidateList'
 
@@ -107,7 +101,7 @@ export function DecisionBrief({
         <h1 id="brief-heading">Decision brief</h1>
         <p className="brief__meta">
           <StatusBadge meta={candidateStatus(candidate.status)} />{' '}
-          <StatusBadge meta={bandStatus(candidateBand(candidate))} />{' '}
+          <StatusBadge meta={bandStatus(candidate.band)} />{' '}
           <span className="muted">
             {strategyLabel(candidate.strategy)} · score {formatScore(candidate.score)}
           </span>
@@ -139,14 +133,18 @@ export function DecisionBrief({
           {brief?.disproof_criterion ?? candidate.failure_condition}
         </BriefField>
         <BriefField id="brief-hours" term="Estimated hours">
-          {brief !== null ? `${brief.estimated_hours} h` : 'Not reported'}
+          {brief?.estimated_hours != null
+            ? `${brief.estimated_hours} h`
+            : 'Pending protocol draft'}
         </BriefField>
         <BriefField id="brief-spend" term="Spend ceiling">
-          {brief !== null ? `$${brief.spend_ceiling_usd.toFixed(2)}` : 'Not reported'}
+          {brief?.spend_ceiling_usd != null
+            ? `$${brief.spend_ceiling_usd.toFixed(2)}`
+            : 'Pending protocol draft'}
         </BriefField>
         <BriefField id="brief-confidence" term="Confidence limits">
-          {brief?.confidence_limits
-            ? `[${brief.confidence_limits[0]}, ${brief.confidence_limits[1]}]`
+          {candidate.confidence_low !== null && candidate.confidence_high !== null
+            ? `[${candidate.confidence_low}, ${candidate.confidence_high}]`
             : 'Not estimated'}
         </BriefField>
       </dl>

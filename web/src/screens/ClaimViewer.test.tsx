@@ -5,12 +5,16 @@ import {
   CLAIM_ID,
   CRITICISM_ID,
   PROJECT_ID,
+  REPLY_ID,
   SPAN_OPPOSING_ID,
   SPAN_SUPPORTING_ID,
   jsonResponse,
   makeClaim,
   makeCriticism,
+  makeEvidenceResponse,
+  makeReply,
   makeSpan,
+  makeVersionDifference,
   stubFetch,
 } from '../test/fixtures'
 import { ClaimViewer } from './ClaimViewer'
@@ -32,42 +36,21 @@ describe('ClaimViewer', () => {
       locator: 'page 3, reviewer comment',
       page: 3,
     })
-    const objection = makeCriticism({
-      current_status: 'unresolved',
-      response_ids: ['99999999-9999-4999-8999-999999999991'],
-    })
+    const objection = makeCriticism({ current_status: 'unresolved', response_ids: [REPLY_ID] })
+    const reply = makeReply()
+    const difference = makeVersionDifference()
     stubFetch(() =>
-      jsonResponse({
-        claim,
-        supporting: [supporting],
-        opposing: [opposing],
-        objections: [objection],
-        official_decision: {
-          decision: 'Reject',
-          rationale: 'The baseline was not matched on sample size.',
-          source: 'venue decision letter',
-        },
-        replies: [
-          {
-            id: '99999999-9999-4999-8999-999999999991',
-            criticism_id: CRITICISM_ID,
-            text: 'We re-ran the baseline with matched samples.',
-            author: 'author',
-          },
-        ],
-        version_differences: [
-          {
-            version_id: 'v-later',
-            earlier_version_id: 'v-earlier',
-            later_version_id: 'v-later',
-            status: 'narrowed',
-            explanation: 'Scope narrowed to the 2019 cohort.',
-            field_differences: [
-              { field: 'population', earlier: 'all cohorts', later: '2019 cohort', kind: 'changed' },
-            ],
-          },
-        ],
-      }),
+      jsonResponse(
+        makeEvidenceResponse({
+          claim,
+          supporting: [supporting],
+          opposing: [opposing],
+          objections: [objection],
+          official_decision: 'Reject',
+          replies: [reply],
+          version_differences: [difference],
+        }),
+      ),
     )
     renderViewer()
 
@@ -96,57 +79,69 @@ describe('ClaimViewer', () => {
 
     const decision = screen.getByTestId('official-decision')
     expect(decision).toHaveTextContent('Reject')
-    expect(decision).toHaveTextContent('The baseline was not matched on sample size.')
-    expect(decision).toHaveTextContent('venue decision letter')
 
-    expect(screen.getByTestId(`reply-${CRITICISM_ID}`)).toHaveTextContent(
-      'We re-ran the baseline with matched samples.',
-    )
+    const replyCell = screen.getByTestId(`reply-${CRITICISM_ID}`)
+    expect(replyCell).toHaveTextContent(reply.source_note)
+    expect(within(replyCell).getByText('Addressed')).toBeInTheDocument()
 
-    const versionDiff = screen.getByTestId('version-diff-v-later')
+    const versionDiff = screen.getByTestId(`version-diff-${difference.version_id}`)
     expect(versionDiff).toHaveTextContent('Narrowed')
-    expect(versionDiff).toHaveTextContent('Scope narrowed to the 2019 cohort.')
-    expect(versionDiff).toHaveTextContent('population')
-    expect(versionDiff).toHaveTextContent('2019 cohort')
+    expect(versionDiff).toHaveTextContent(difference.summary)
   })
 
-  it('falls back to response ids when no reply text is sent', async () => {
+  it('says no decision is available when the venue decision is null', async () => {
+    stubFetch(() => jsonResponse(makeEvidenceResponse()))
+    renderViewer()
+
+    expect(await screen.findByTestId('official-decision')).toHaveTextContent(
+      /no decision available/i,
+    )
+  })
+
+  it('renders one version difference per related version with its own status', async () => {
+    const retained = makeVersionDifference({
+      version_id: 'v-retained',
+      status: 'retained',
+      summary: 'Claim retained unchanged.',
+    })
+    const contradicted = makeVersionDifference({
+      version_id: 'v-contradicted',
+      status: 'contradicted',
+      summary: 'Sample size changed from 40 to 400.',
+    })
     stubFetch(() =>
-      jsonResponse({
-        claim: makeClaim(),
-        supporting: [],
-        opposing: [],
-        objections: [
-          makeCriticism({ response_ids: ['99999999-9999-4999-8999-999999999991'] }),
-        ],
-      }),
+      jsonResponse(makeEvidenceResponse({ version_differences: [retained, contradicted] })),
     )
     renderViewer()
 
-    expect(await screen.findByTestId(`reply-${CRITICISM_ID}`)).toHaveTextContent(
-      '99999999-9999-4999-8999-999999999991',
+    expect(await screen.findByTestId('version-diff-v-retained')).toHaveTextContent('Retained')
+    const second = screen.getByTestId('version-diff-v-contradicted')
+    expect(second).toHaveTextContent('Contradicted')
+    expect(second).toHaveTextContent('Sample size changed from 40 to 400.')
+  })
+
+  it('falls back to response ids when no author reply is linked', async () => {
+    stubFetch(() =>
+      jsonResponse(
+        makeEvidenceResponse({
+          objections: [makeCriticism({ response_ids: [REPLY_ID] })],
+        }),
+      ),
     )
+    renderViewer()
+
+    expect(await screen.findByTestId(`reply-${CRITICISM_ID}`)).toHaveTextContent(REPLY_ID)
   })
 
   it('shows no_evidence when the claim has no evidence and no objections', async () => {
-    stubFetch(() =>
-      jsonResponse({ claim: makeClaim(), supporting: [], opposing: [], objections: [] }),
-    )
+    stubFetch(() => jsonResponse(makeEvidenceResponse()))
     renderViewer()
 
     expect(await screen.findByTestId('empty-state-no_evidence')).toBeInTheDocument()
   })
 
   it('shows unfinished_search instead of no_evidence while the search is open', async () => {
-    stubFetch(() =>
-      jsonResponse({
-        claim: makeClaim(),
-        supporting: [],
-        opposing: [],
-        objections: [],
-        search_complete: false,
-      }),
-    )
+    stubFetch(() => jsonResponse(makeEvidenceResponse({ search_complete: false })))
     renderViewer()
 
     expect(await screen.findByTestId('empty-state-unfinished_search')).toBeInTheDocument()
@@ -169,14 +164,5 @@ describe('ClaimViewer', () => {
     renderViewer()
 
     expect(await screen.findByTestId('empty-state-no_access')).toBeInTheDocument()
-  })
-
-  it('shows the official decision section even when the API omits it', async () => {
-    stubFetch(() =>
-      jsonResponse({ claim: makeClaim(), supporting: [], opposing: [], objections: [] }),
-    )
-    renderViewer()
-
-    expect(await screen.findByTestId('official-decision')).toHaveTextContent(/not reported/i)
   })
 })

@@ -5,14 +5,7 @@ import { ErrorPanel } from '../components/ErrorPanel'
 import { Link } from '../components/Link'
 import { Loading } from '../components/Loading'
 import { StatusBadge } from '../components/StatusBadge'
-import {
-  abstentionReason,
-  bandStatus,
-  candidateBand,
-  candidateStatus,
-  formatScore,
-  strategyLabel,
-} from '../lib/status'
+import { bandStatus, candidateStatus, formatScore, strategyLabel } from '../lib/status'
 import { useApiResource } from '../lib/useApiResource'
 
 export interface ScreenProps {
@@ -69,7 +62,7 @@ export function CandidateList({ api, projectId }: ScreenProps) {
                     {formatScore(candidate.score)}
                   </td>
                   <td data-testid={`candidate-band-${candidate.id}`}>
-                    <StatusBadge meta={bandStatus(candidateBand(candidate))} />
+                    <StatusBadge meta={bandStatus(candidate.band)} />
                   </td>
                   <td data-testid={`candidate-strategy-${candidate.id}`}>
                     {strategyLabel(candidate.strategy)}
@@ -78,7 +71,7 @@ export function CandidateList({ api, projectId }: ScreenProps) {
                     <StatusBadge meta={candidateStatus(candidate.status)} />
                   </td>
                   <td data-testid={`candidate-abstain-reason-${candidate.id}`}>
-                    {abstentionReason(candidate)}
+                    {candidate.abstain_reason ?? 'None'}
                   </td>
                   <td>
                     <Link
