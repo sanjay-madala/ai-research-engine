@@ -6,6 +6,7 @@ the Postgres implementation from app/store/postgres.py.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import uuid
 from collections.abc import Sequence
@@ -13,7 +14,7 @@ from dataclasses import dataclass, field
 
 from app.domain.errors import BudgetConflict, Conflict, RevisionConflict
 from app.domain.types import AuditEvent, LedgerEntry, MutableRecord
-from app.shared.idempotency import IdempotencyRecord
+from app.shared.idempotency import Action, IdempotencyRecord
 from app.store.base import ArtifactRef
 
 
@@ -105,12 +106,30 @@ class InMemoryLedger:
 class InMemoryIdempotency:
     def __init__(self) -> None:
         self._records: dict[tuple[uuid.UUID, str], IdempotencyRecord] = {}
+        self._locks: dict[tuple[uuid.UUID, str], asyncio.Lock] = {}
 
     async def get(self, project_id: uuid.UUID, key: str) -> IdempotencyRecord | None:
         return self._records.get((project_id, key))
 
     async def put(self, record: IdempotencyRecord) -> None:
         self._records.setdefault((record.project_id, record.key), record)
+
+    async def run_once(self, record: IdempotencyRecord, action: Action) -> dict[str, object]:
+        lock = self._locks.setdefault((record.project_id, record.key), asyncio.Lock())
+        async with lock:
+            existing = self._records.get((record.project_id, record.key))
+            if existing is not None:
+                if existing.request_digest != record.request_digest:
+                    raise Conflict("idempotency_conflict", "same key with a different request digest")
+                return existing.response
+            response = await action()
+            self._records[(record.project_id, record.key)] = IdempotencyRecord(
+                project_id=record.project_id,
+                key=record.key,
+                request_digest=record.request_digest,
+                response=response,
+            )
+            return response
 
 
 @dataclass

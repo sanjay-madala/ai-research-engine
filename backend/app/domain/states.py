@@ -10,6 +10,7 @@ from collections.abc import Mapping
 
 from app.domain.errors import InvalidStateTransition
 from app.domain.types import (
+    CandidateStatus,
     FindingState,
     HypothesisState,
     ObjectionState,
@@ -81,12 +82,25 @@ FINDING: Machine = {
     FindingState.RETRACTED: frozenset(),
 }
 
+CANDIDATE: Machine = {
+    CandidateStatus.DRAFT: frozenset({CandidateStatus.SCREENED}),
+    CandidateStatus.SCREENED: frozenset({CandidateStatus.SHORTLISTED, CandidateStatus.DUPLICATE, CandidateStatus.ALREADY_ADDRESSED, CandidateStatus.INFEASIBLE, CandidateStatus.UNSUPPORTED, CandidateStatus.DEFERRED}),
+    CandidateStatus.SHORTLISTED: frozenset({CandidateStatus.PROTOCOL_READY, CandidateStatus.DEFERRED, CandidateStatus.INFEASIBLE}),
+    CandidateStatus.PROTOCOL_READY: frozenset({CandidateStatus.DEFERRED}),
+    CandidateStatus.DUPLICATE: frozenset(),
+    CandidateStatus.ALREADY_ADDRESSED: frozenset(),
+    CandidateStatus.INFEASIBLE: frozenset(),
+    CandidateStatus.UNSUPPORTED: frozenset(),
+    CandidateStatus.DEFERRED: frozenset({CandidateStatus.SCREENED}),
+}
+
 MACHINES: Mapping[str, Machine] = {
     "source_version": SOURCE_VERSION,
     "objection": OBJECTION,
     "hypothesis": HYPOTHESIS,
     "run": RUN,
     "finding": FINDING,
+    "candidate": CANDIDATE,
 }
 
 
