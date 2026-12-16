@@ -178,7 +178,10 @@ def _criticisms_by_work(corpus: Corpus) -> dict[uuid.UUID, list[Criticism]]:
 def rank_papers(
     corpus: Corpus, titles: Mapping[str, str] | None = None
 ) -> list[PaperRow]:
-    """Papers by summed unresolved-criticism weight, then forum ascending."""
+    """Papers by summed unresolved-criticism weight, then forum ascending.
+
+    Every paper is ranked; one without attributed objections keeps weight 0.
+    """
     grouped = _criticisms_by_work(corpus)
     rows: list[PaperRow] = []
     for work in corpus.paper_works:
@@ -217,6 +220,11 @@ def year_counts(corpus: Corpus) -> dict[int, int]:
 
 
 def papers_with_reviews(corpus: Corpus) -> int:
+    """Papers with at least one reviewer criticism attributed to them.
+
+    Attribution goes through the criticism's claim ids or evidence span ids,
+    so a review that links to neither cannot be counted for a paper.
+    """
     paper_ids = {work.id for work in corpus.paper_works}
     covered = {
         work_id
