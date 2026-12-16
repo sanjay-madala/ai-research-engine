@@ -52,6 +52,8 @@ class AnalysisReport(BaseModel):
     by_objection: tuple[ObjectionCount, ...]
     top: tuple[PaperRank, ...]
     exclusions: dict[str, int] = Field(default_factory=dict)
+    by_year_objection: dict[int, tuple[ObjectionCount, ...]] = Field(default_factory=dict)
+    mean_severity_by_year: dict[int, float] = Field(default_factory=dict)
 
 
 def objection_weight(severity: int, agreement: int, confidence: int) -> float:
