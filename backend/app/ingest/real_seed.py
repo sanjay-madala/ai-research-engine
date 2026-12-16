@@ -58,10 +58,11 @@ Numeric mapping (documented, missing value -> 0):
 Low-information flag: a review whose objection text (weaknesses + questions,
 falling back to the review body) is empty or only pointers/placeholders ("see
 weaknesses", "please refer to the weaknesses", "None", "See above.") still
-becomes one Criticism, flagged with taxonomy ``OTHER`` and severity, agreement
-and confidence all 0, so it never inflates the ranking weight. Its evidence span
-covers whatever retained text exists, or a retained "(no review text)" marker
-for a completely empty review.
+becomes one Criticism, flagged with taxonomy ``OTHER`` (its summary may describe
+the paper, but it states no objection) and severity, agreement and confidence
+all 0, so it never inflates the ranking weight. Its evidence span covers
+whatever retained text exists, or a retained "(no review text)" marker for a
+completely empty review.
 
 Meta-reviews have no numeric fields, so they reuse the extract slice's text
 heuristics (severity/confidence) and are counted as one agreeing speaker.
@@ -697,6 +698,13 @@ def taxonomy_for(text: str) -> tuple[ObjectionCode, ...]:
     return codes or (ObjectionCode.BASE,)
 
 
+def taxonomy_for_review(review: SeedReview) -> tuple[ObjectionCode, ...]:
+    """One review's taxonomy; a low-information objection is flagged ``OTHER``."""
+    if is_low_information(review_issue_text(review)):
+        return (ObjectionCode.OTHER,)
+    return taxonomy_for(taxonomy_text(review))
+
+
 @dataclass
 class _ClaimHandle:
     """Adapter for ``link_claims``: its protocol declares settable attributes."""
@@ -970,7 +978,7 @@ class RealSeedImporter:
                         source_note=f"hf-seed:{row.forum}:review:{review.id}",
                         speaker_type="reviewer",
                         claim_ids=link_claims(issue_text, claim_refs),
-                        taxonomy=taxonomy_for(taxonomy_text(review)),
+                        taxonomy=taxonomy_for_review(review),
                         severity=0 if low_information else severity_from_rating(review.rating),
                         agreement=(
                             0 if low_information else agreement_from_confidence(review.confidence)

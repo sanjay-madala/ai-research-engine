@@ -39,6 +39,7 @@ from app.ingest.real_seed import (
     resolve_span,
     severity_from_rating,
     taxonomy_for,
+    taxonomy_for_review,
     taxonomy_text,
 )
 from app.shared.idempotency import canonical_request_digest
@@ -542,6 +543,15 @@ def test_low_information_reviews_are_recognized() -> None:
     assert is_low_information("None")
     assert is_low_information("See above.")
     assert not is_low_information("The proof of Theorem 2 is missing.")
+
+
+def test_pointer_review_is_flagged_even_with_a_descriptive_summary() -> None:
+    review = SeedReview(
+        id="r1",
+        questions="Please refer to the weaknesses.",
+        summary="The paper studies the effect of overparameterization.",
+    )
+    assert taxonomy_for_review(review) == (ObjectionCode.OTHER,)
 
 
 def test_span_resolution_rejects_a_tampered_span() -> None:
