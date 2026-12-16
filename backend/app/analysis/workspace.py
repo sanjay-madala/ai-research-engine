@@ -63,7 +63,8 @@ QA_EXCERPT_LIMIT = 1200
 QA_PROMPT_VERSION = "analysis-qa-v1"
 QA_MODEL_NAME = "analysis-qa"
 QA_MODEL_POLICY = "analysis-qa"
-QA_MAX_OUTPUT_TOKENS = 1024
+QA_MAX_OUTPUT_TOKENS = 4096
+QA_TEMPERATURE = 1.0
 QA_USABLE_INPUT_TOKENS = 120_000
 EVIDENCE_ONLY_REASON = "model_gateway_unavailable"
 NO_EVIDENCE_REASON = "no_matching_evidence"
@@ -450,6 +451,7 @@ class AnalysisWorkspace:
             prompt=_qa_prompt(question, best.text),
             response_schema=QA_RESPONSE_SCHEMA,
             max_output_tokens=QA_MAX_OUTPUT_TOKENS,
+            temperature=QA_TEMPERATURE,
         )
         reservation_id = uuid.uuid4()
         entry = LedgerEntry(
