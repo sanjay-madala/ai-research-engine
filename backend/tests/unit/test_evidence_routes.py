@@ -16,15 +16,18 @@ from app.domain.types import (
     DecisionCategory,
     DecisionLabelSource,
     EvidenceSpan,
+    Mode,
     ObjectionCode,
     Provenance,
     Relation,
     RelationPredicate,
+    Snapshot,
     Submission,
     Version,
     Work,
 )
 from app.main import create_app
+from app.store.replay_guard import record_hash
 from tests.support.memory_store import InMemoryStore
 
 PROVENANCE = Provenance(source="fixture")
@@ -776,3 +779,125 @@ async def test_failed_adjudication_does_not_burn_the_idempotency_key(
     )
     assert retried.status_code == 200
     assert retried.json()["relation"]["revision"] == 2
+
+
+def _snapshot(
+    project_id: uuid.UUID,
+    *,
+    cutoff: datetime,
+    records: tuple[Work | Version | Claim | Criticism | EvidenceSpan, ...],
+    sealed: bool = True,
+) -> Snapshot:
+    return Snapshot(
+        project_id=project_id,
+        actor="curator",
+        provenance=PROVENANCE,
+        mode=Mode.HISTORICAL_REPLAY,
+        permitted_record_ids=tuple(record.id for record in records),
+        record_hashes={str(record.id): record_hash(record) for record in records},
+        cutoff=cutoff,
+        policy_version="test",
+        index_version="test",
+        manifest_digest="a" * 64,
+        sealed_at=datetime(2026, 12, 16, tzinfo=UTC) if sealed else None,
+    )
+
+
+async def test_replay_snapshot_hides_a_post_cutoff_version_on_the_timeline(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    visible = await memory_store.versions.create(
+        _version(project_id, work.id, "v1", datetime(2026, 1, 1, tzinfo=UTC))
+    )
+    later = await memory_store.versions.create(
+        _version(project_id, work.id, "v2", datetime(2027, 6, 1, tzinfo=UTC))
+    )
+    snapshot = await memory_store.snapshots.create(
+        _snapshot(
+            project_id,
+            cutoff=datetime(2027, 1, 1, tzinfo=UTC),
+            records=(work, visible, later),
+        )
+    )
+    headers = {"X-Actor": "reader", "X-Role": "reader"}
+    live = await evidence_client.get(
+        f"/v1/projects/{project_id}/works/{work.id}/timeline", headers=headers
+    )
+    assert [version["id"] for version in live.json()["versions"]] == [
+        str(visible.id),
+        str(later.id),
+    ]
+    replay = await evidence_client.get(
+        f"/v1/projects/{project_id}/works/{work.id}/timeline?snapshot_id={snapshot.id}",
+        headers=headers,
+    )
+    assert replay.status_code == 200
+    assert [version["id"] for version in replay.json()["versions"]] == [str(visible.id)]
+
+
+async def test_replay_snapshot_hides_a_non_permitted_claim(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    version = await memory_store.versions.create(
+        _version(project_id, work.id, "v1", datetime(2026, 1, 1, tzinfo=UTC))
+    )
+    permitted = await memory_store.claims.create(
+        _claim(project_id, version.id, "Accuracy improves by 2 pp.")
+    )
+    hidden = await memory_store.claims.create(
+        _claim(project_id, version.id, "Latency drops by 10 ms.")
+    )
+    snapshot = await memory_store.snapshots.create(
+        _snapshot(
+            project_id,
+            cutoff=datetime(2027, 1, 1, tzinfo=UTC),
+            records=(work, version, permitted),
+        )
+    )
+    headers = {"X-Actor": "reader", "X-Role": "reader"}
+    shown = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{permitted.id}/evidence?snapshot_id={snapshot.id}",
+        headers=headers,
+    )
+    assert shown.status_code == 200
+    assert shown.json()["claim"]["id"] == str(permitted.id)
+    concealed = await evidence_client.get(
+        f"/v1/projects/{project_id}/claims/{hidden.id}/evidence?snapshot_id={snapshot.id}",
+        headers=headers,
+    )
+    assert concealed.status_code == 404
+    assert concealed.json()["code"] == "not_found"
+
+
+async def test_replay_snapshot_must_be_sealed(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    snapshot = await memory_store.snapshots.create(
+        _snapshot(
+            project_id,
+            cutoff=datetime(2027, 1, 1, tzinfo=UTC),
+            records=(work,),
+            sealed=False,
+        )
+    )
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/works/{work.id}/timeline?snapshot_id={snapshot.id}",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    assert response.status_code == 422
+    assert response.json()["code"] == "snapshot_unsealed"
+
+
+async def test_unknown_snapshot_is_not_found(
+    evidence_client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    work = await memory_store.works.create(_work(project_id))
+    response = await evidence_client.get(
+        f"/v1/projects/{project_id}/works/{work.id}/timeline?snapshot_id={uuid.uuid4()}",
+        headers={"X-Actor": "reader", "X-Role": "reader"},
+    )
+    assert response.status_code == 404
+    assert response.json()["code"] == "not_found"

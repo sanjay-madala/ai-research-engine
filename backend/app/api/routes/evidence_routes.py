@@ -33,7 +33,7 @@ from app.api.deps import (
     get_store,
     require_role,
 )
-from app.domain.errors import DomainError, InvalidScientificInput, RevisionConflict
+from app.domain.errors import InvalidScientificInput, NotFound, RevisionConflict
 from app.domain.types import (
     AuditEvent,
     Claim,
@@ -44,6 +44,7 @@ from app.domain.types import (
     RelationPredicate,
     RelationStatus,
     Role,
+    Snapshot,
     Version,
     VersionClaimStatus,
     VersionDifference,
@@ -53,6 +54,7 @@ from app.lineage.classify import ClaimDifference, ClaimView, compare_versions
 from app.lineage.dependencies import propagate_correction
 from app.shared.idempotency import IdempotencyRecord, canonical_request_digest
 from app.store.base import Repository, Store
+from app.store.replay_guard import ReplayViolation, assert_permitted
 
 router = APIRouter(tags=["evidence"])
 
@@ -66,10 +68,6 @@ _DEPENDENCY_PREDICATES = frozenset(
     {RelationPredicate.DEPENDS_ON, RelationPredicate.DERIVED_FROM, RelationPredicate.SUPERSEDES}
 )
 _OPPOSING_PREDICATES = frozenset({RelationPredicate.CHALLENGES, RelationPredicate.CONTRADICTS})
-
-
-class NotFound(DomainError):
-    status_code = 404
 
 
 class AdjudicationRequest(BaseModel):
@@ -93,8 +91,34 @@ async def _get_or_404[T: MutableRecord](
 ) -> T:
     record = await repo.get(project_id, record_id)
     if record is None:
-        raise NotFound("not_found", f"{entity} {record_id} does not exist", field=entity)
+        raise NotFound(entity, record_id)
     return record
+
+
+async def _resolve_snapshot(
+    store: Store, project_id: uuid.UUID, snapshot_id: uuid.UUID | None
+) -> Snapshot | None:
+    if snapshot_id is None:
+        return None
+    snapshot = await store.snapshots.get(project_id, snapshot_id)
+    if snapshot is None:
+        raise NotFound("snapshot", snapshot_id)
+    if snapshot.sealed_at is None:
+        raise ReplayViolation(
+            "snapshot_unsealed", "replay requires a sealed snapshot", field="snapshot_id"
+        )
+    return snapshot
+
+
+def _permitted(snapshot: Snapshot | None, record: MutableRecord) -> bool:
+    """A sealed snapshot is the replay boundary; anything outside it is hidden."""
+    if snapshot is None:
+        return True
+    try:
+        assert_permitted(snapshot, record)
+    except ReplayViolation:
+        return False
+    return True
 
 
 def _version_order(version: Any) -> tuple[bool, datetime, datetime, str]:
@@ -113,14 +137,26 @@ async def work_timeline(
     actor: Annotated[str, Depends(get_actor)],
     role: Annotated[Role, Depends(get_role)],
     store: Annotated[Store, Depends(get_store)],
+    snapshot_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
-    await _get_or_404(store.works, project_id, work_id, "work")
+    snapshot = await _resolve_snapshot(store, project_id, snapshot_id)
+    work = await _get_or_404(store.works, project_id, work_id, "work")
+    if not _permitted(snapshot, work):
+        raise NotFound("work", work_id)
     versions = sorted(
-        (version for version in await _list_all(store.versions, project_id) if version.work_id == work_id),
+        (
+            version
+            for version in await _list_all(store.versions, project_id)
+            if version.work_id == work_id and _permitted(snapshot, version)
+        ),
         key=_version_order,
     )
     version_ids = {version.id for version in versions}
-    claims = [claim for claim in await _list_all(store.claims, project_id) if claim.version_id in version_ids]
+    claims = [
+        claim
+        for claim in await _list_all(store.claims, project_id)
+        if claim.version_id in version_ids and _permitted(snapshot, claim)
+    ]
     claims_by_version: dict[uuid.UUID, list[ClaimView]] = {
         version.id: [
             ClaimView.from_claim(claim) for claim in claims if claim.version_id == version.id
@@ -148,10 +184,22 @@ async def claim_evidence(
     actor: Annotated[str, Depends(get_actor)],
     role: Annotated[Role, Depends(get_role)],
     store: Annotated[Store, Depends(get_store)],
+    snapshot_id: uuid.UUID | None = None,
 ) -> dict[str, Any]:
+    snapshot = await _resolve_snapshot(store, project_id, snapshot_id)
     claim = await _get_or_404(store.claims, project_id, claim_id, "claim")
-    spans = {span.id: span for span in await _list_all(store.evidence_spans, project_id)}
-    criticisms = await _list_all(store.criticisms, project_id)
+    if not _permitted(snapshot, claim):
+        raise NotFound("claim", claim_id)
+    spans = {
+        span.id: span
+        for span in await _list_all(store.evidence_spans, project_id)
+        if _permitted(snapshot, span)
+    }
+    criticisms = [
+        criticism
+        for criticism in await _list_all(store.criticisms, project_id)
+        if _permitted(snapshot, criticism)
+    ]
     objections = [
         criticism
         for criticism in criticisms
@@ -170,7 +218,11 @@ async def claim_evidence(
     supporting = [spans[span_id] for span_id in claim.evidence_ids if span_id in spans]
     opposing_ids = {span_id for criticism in objections for span_id in criticism.evidence_ids}
     for relation in await _list_all(store.relations, project_id):
-        if relation.object_id == claim_id and relation.predicate in _OPPOSING_PREDICATES:
+        if (
+            relation.object_id == claim_id
+            and relation.predicate in _OPPOSING_PREDICATES
+            and _permitted(snapshot, relation)
+        ):
             opposing_ids.update(relation.opposing_span_ids)
     opposing = [spans[span_id] for span_id in sorted(opposing_ids, key=str) if span_id in spans]
     return {
@@ -178,13 +230,15 @@ async def claim_evidence(
         "supporting": supporting,
         "opposing": opposing,
         "objections": objections,
-        "official_decision": await _official_decision(store, project_id, claim),
+        "official_decision": await _official_decision(store, project_id, claim, snapshot),
         "replies": replies,
-        "version_differences": await _version_differences(store, project_id, claim),
+        "version_differences": await _version_differences(store, project_id, claim, snapshot),
     }
 
 
-async def _official_decision(store: Store, project_id: uuid.UUID, claim: Claim) -> str | None:
+async def _official_decision(
+    store: Store, project_id: uuid.UUID, claim: Claim, snapshot: Snapshot | None
+) -> str | None:
     """The venue decision for the claim's version family, returned verbatim.
 
     OpenReview imports the forum root and its reply notes (decision,
@@ -198,13 +252,13 @@ async def _official_decision(store: Store, project_id: uuid.UUID, claim: Claim) 
         family_ids.update(
             version.id
             for version in await _list_all(store.versions, project_id)
-            if version.work_id == claim_version.work_id
+            if version.work_id == claim_version.work_id and _permitted(snapshot, version)
         )
     submissions = sorted(
         (
             submission
             for submission in await _list_all(store.submissions, project_id)
-            if submission.version_id in family_ids
+            if submission.version_id in family_ids and _permitted(snapshot, submission)
         ),
         key=lambda submission: (
             submission.version_id != claim.version_id,
@@ -237,7 +291,7 @@ def _summarize_difference(difference: ClaimDifference, earlier: str, later: str)
 
 
 async def _version_differences(
-    store: Store, project_id: uuid.UUID, claim: Claim
+    store: Store, project_id: uuid.UUID, claim: Claim, snapshot: Snapshot | None
 ) -> list[VersionDifference]:
     claim_version = await store.versions.get(project_id, claim.version_id)
     if claim_version is None:
@@ -246,14 +300,18 @@ async def _version_differences(
         (
             version
             for version in await _list_all(store.versions, project_id)
-            if version.work_id == claim_version.work_id
+            if version.work_id == claim_version.work_id and _permitted(snapshot, version)
         ),
         key=_version_order,
     )
     position = {version.id: index for index, version in enumerate(versions)}
     if claim_version.id not in position:
         return []
-    all_claims = await _list_all(store.claims, project_id)
+    all_claims = [
+        stored
+        for stored in await _list_all(store.claims, project_id)
+        if _permitted(snapshot, stored)
+    ]
     claims_by_version: dict[uuid.UUID, list[ClaimView]] = {
         version.id: [
             ClaimView.from_claim(stored) for stored in all_claims if stored.version_id == version.id
