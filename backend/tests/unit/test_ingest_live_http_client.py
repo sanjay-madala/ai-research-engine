@@ -276,3 +276,34 @@ def test_settings_resolution_prefers_explicit_then_fetcher_then_env(
             raise NotImplementedError
 
     assert resolve_settings(None, BareFetcher()).user_agent == "env-agent/1"  # type: ignore[arg-type]
+
+
+@respx.mock
+def test_retry_after_is_honoured_for_429() -> None:
+    sleeps: list[float] = []
+    respx.get(ARXIV_URL).mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "60"}),
+            httpx.Response(200, content=b"ok"),
+        ]
+    )
+    fetcher = HttpxFetcher(_settings(), sleep=sleeps.append)
+
+    assert fetcher.get(ARXIV_URL).body == b"ok"
+    assert sleeps == [60.0]
+
+
+@respx.mock
+def test_non_numeric_retry_after_falls_back_to_backoff() -> None:
+    sleeps: list[float] = []
+    respx.get(ARXIV_URL).mock(
+        side_effect=[
+            httpx.Response(429, headers={"Retry-After": "Wed, 16 Dec 2026 00:00:00 GMT"}),
+            httpx.Response(200, content=b"ok"),
+        ]
+    )
+    fetcher = HttpxFetcher(_settings(), sleep=sleeps.append)
+
+    fetcher.get(ARXIV_URL)
+
+    assert sleeps == [1.0]

@@ -65,6 +65,26 @@ def resolve_settings(
     return LiveSourceSettings.from_env()
 
 
+def _retry_after(headers: Mapping[str, str]) -> float | None:
+    """The source's Retry-After instruction in seconds, when it is one."""
+    value = headers.get("Retry-After")
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except ValueError:
+        return None
+    return seconds if seconds >= 0 else None
+
+
+class RateLimited(TransientFetchError):
+    """A 429 that may carry the source's Retry-After instruction."""
+
+    def __init__(self, message: str, *, status: int, retry_after: float | None) -> None:
+        super().__init__(message, status=status, retryable=True)
+        self.retry_after = retry_after
+
+
 class TokenBucket:
     """Per-source request pacing with burst capacity and injectable time."""
 
@@ -162,10 +182,15 @@ class HttpxFetcher:
                 bucket.acquire()
             try:
                 return self._get_once(url, params, request_headers)
-            except TransientFetchError:
+            except TransientFetchError as exc:
                 if attempt == attempts:
                     raise
-                self._sleep(self._policy.base_delay_s * float(2 ** (attempt - 1)))
+                delay = (
+                    exc.retry_after
+                    if isinstance(exc, RateLimited) and exc.retry_after is not None
+                    else self._policy.base_delay_s * float(2 ** (attempt - 1))
+                )
+                self._sleep(delay)
         raise AssertionError("unreachable: the retry loop always returns or raises")
 
     def _get_once(
@@ -189,7 +214,13 @@ class HttpxFetcher:
             )
         if status in (401, 403):
             raise PermissionDenied(f"{status} from {url}: permission denied", status=status)
-        if status == 429 or status >= 500:
+        if status == 429:
+            raise RateLimited(
+                f"{status} from {url}",
+                status=status,
+                retry_after=_retry_after(response.headers),
+            )
+        if status >= 500:
             raise TransientFetchError(f"{status} from {url}", status=status, retryable=True)
         raise FetchError(f"{status} from {url}", status=status)
 
