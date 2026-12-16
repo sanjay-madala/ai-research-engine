@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import uuid
 from datetime import UTC, datetime
 from typing import Literal
@@ -428,3 +429,135 @@ async def test_report_is_deterministic_for_the_same_corpus(
     second = await build_report(store, project_id, generated_at=FIXED_NOW)
 
     assert first.model_dump() == second.model_dump()
+
+
+async def test_by_year_objection_counts_unresolved_codes_per_submission_year(
+    memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    store = memory_store
+    _, version_2020, _ = await add_paper(store, project_id, forum="paper-2020", year=2020)
+    _, version_2021, _ = await add_paper(store, project_id, forum="paper-2021", year=2021)
+    await add_paper(store, project_id, forum="paper-2022", year=2022)
+    claim_2020 = await add_claim(store, project_id, version_2020)
+    claim_2021 = await add_claim(store, project_id, version_2021)
+    # A code repeated inside one criticism counts once.
+    await add_criticism(
+        store,
+        project_id,
+        claim_ids=(claim_2020.id,),
+        taxonomy=(ObjectionCode.STAT, ObjectionCode.STAT),
+    )
+    await add_criticism(
+        store,
+        project_id,
+        claim_ids=(claim_2020.id,),
+        taxonomy=(ObjectionCode.STAT, ObjectionCode.BASE),
+        source_note="review-2#issue-1",
+    )
+    # Addressed criticisms never appear in the per-year objection counts.
+    await add_criticism(
+        store,
+        project_id,
+        claim_ids=(claim_2020.id,),
+        taxonomy=(ObjectionCode.NOV,),
+        status=ObjectionState.ADDRESSED,
+        source_note="review-3#issue-1",
+    )
+    await add_criticism(
+        store,
+        project_id,
+        claim_ids=(claim_2021.id,),
+        taxonomy=(ObjectionCode.BASE, ObjectionCode.ABL),
+        source_note="review-4#issue-1",
+    )
+
+    report = await build_report(store, project_id, generated_at=FIXED_NOW)
+
+    assert report.by_year_objection == {
+        # STAT 2 outranks BASE 1; STAT appears only in 2020.
+        2020: (
+            ObjectionCount(code=ObjectionCode.STAT, count=2),
+            ObjectionCount(code=ObjectionCode.BASE, count=1),
+        ),
+        # Ties break by code: ABL before BASE; ABL appears only in 2021.
+        2021: (
+            ObjectionCount(code=ObjectionCode.ABL, count=1),
+            ObjectionCount(code=ObjectionCode.BASE, count=1),
+        ),
+    }
+    # The year with no objections is absent, not an empty tuple.
+    assert 2022 not in report.by_year_objection
+    assert set(report.by_year_objection) <= set(report.by_year)
+
+
+async def test_mean_severity_by_year_averages_reviewer_criticisms(
+    memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    store = memory_store
+    _, version_2020, _ = await add_paper(store, project_id, forum="paper-2020", year=2020)
+    _, version_2021, _ = await add_paper(store, project_id, forum="paper-2021", year=2021)
+    await add_paper(store, project_id, forum="paper-2022", year=2022)
+    claim_2020 = await add_claim(store, project_id, version_2020)
+    claim_2021 = await add_claim(store, project_id, version_2021)
+    await add_criticism(store, project_id, claim_ids=(claim_2020.id,), severity=2)
+    await add_criticism(
+        store, project_id, claim_ids=(claim_2020.id,), severity=3, source_note="review-2#issue-1"
+    )
+    await add_criticism(
+        store, project_id, claim_ids=(claim_2020.id,), severity=3, source_note="review-3#issue-1"
+    )
+    # Non-reviewer speakers are not reviewer criticisms.
+    await add_criticism(
+        store,
+        project_id,
+        claim_ids=(claim_2020.id,),
+        severity=4,
+        speaker="meta_review",
+        source_note="meta#issue-1",
+    )
+    # Severity trends cover every reviewer criticism, addressed or not.
+    await add_criticism(
+        store,
+        project_id,
+        claim_ids=(claim_2021.id,),
+        severity=4,
+        status=ObjectionState.ADDRESSED,
+        source_note="review-4#issue-1",
+    )
+
+    report = await build_report(store, project_id, generated_at=FIXED_NOW)
+
+    assert report.mean_severity_by_year == {2020: 2.67, 2021: 4.0}
+    assert 2022 not in report.mean_severity_by_year
+
+
+async def test_per_year_trends_are_deterministic_and_ordered_by_year_in_json(
+    memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    store = memory_store
+    # Insert 2021 before 2020 so ordering cannot come from paper insertion order.
+    _, version_2021, _ = await add_paper(store, project_id, forum="paper-2021", year=2021)
+    _, version_2020, _ = await add_paper(store, project_id, forum="paper-2020", year=2020)
+    claim_2021 = await add_claim(store, project_id, version_2021)
+    claim_2020 = await add_claim(store, project_id, version_2020)
+    await add_criticism(
+        store, project_id, claim_ids=(claim_2021.id,), taxonomy=(ObjectionCode.STAT,), severity=3
+    )
+    await add_criticism(
+        store,
+        project_id,
+        claim_ids=(claim_2020.id,),
+        taxonomy=(ObjectionCode.BASE,),
+        severity=1,
+        source_note="review-2#issue-1",
+    )
+
+    first = await build_report(store, project_id, generated_at=FIXED_NOW)
+    second = await build_report(store, project_id, generated_at=FIXED_NOW)
+
+    assert first.model_dump() == second.model_dump()
+    assert list(first.by_year_objection) == [2020, 2021]
+    assert list(first.mean_severity_by_year) == [2020, 2021]
+    exported = json.loads(first.model_dump_json())
+    assert list(exported["by_year_objection"]) == ["2020", "2021"]
+    assert list(exported["mean_severity_by_year"]) == ["2020", "2021"]

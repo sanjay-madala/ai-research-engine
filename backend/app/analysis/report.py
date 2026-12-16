@@ -219,6 +219,54 @@ def year_counts(corpus: Corpus) -> dict[int, int]:
     return dict(sorted(counts.items()))
 
 
+def _years_of(corpus: Corpus, criticism: Criticism) -> frozenset[int]:
+    """Submission years a criticism belongs to, through its attributed works.
+
+    A paper's year is its first submission year, matching ``year_counts``; a
+    criticism targeting works in several years belongs to each of them.
+    """
+    return frozenset(
+        corpus.submissions_by_work[work_id][0].year
+        for work_id in corpus.criticism_works[criticism.id]
+        if work_id in corpus.submissions_by_work
+    )
+
+
+def year_objection_counts(corpus: Corpus) -> dict[int, tuple[ObjectionCount, ...]]:
+    """Unresolved taxonomy counts per submission year, years ascending.
+
+    Each year's tuple follows ``objection_counts`` ordering (count desc, then
+    code), and years without unresolved objections are omitted.
+    """
+    per_year: dict[int, list[Criticism]] = {}
+    for criticism in corpus.criticisms:
+        if not is_unresolved(criticism.current_status):
+            continue
+        for year in _years_of(corpus, criticism):
+            per_year.setdefault(year, []).append(criticism)
+    return {
+        year: objection_counts(tuple(rows)) for year, rows in sorted(per_year.items())
+    }
+
+
+def year_mean_severity(corpus: Corpus) -> dict[int, float]:
+    """Mean reviewer-criticism severity per submission year, rounded to 2 dp.
+
+    Every reviewer criticism counts, whatever its status; years without any
+    reviewer criticism are omitted.
+    """
+    severities: dict[int, list[int]] = {}
+    for criticism in corpus.criticisms:
+        if criticism.speaker_type != "reviewer":
+            continue
+        for year in _years_of(corpus, criticism):
+            severities.setdefault(year, []).append(criticism.severity)
+    return {
+        year: round(sum(values) / len(values), 2)
+        for year, values in sorted(severities.items())
+    }
+
+
 def papers_with_reviews(corpus: Corpus) -> int:
     """Papers with at least one reviewer criticism attributed to them.
 
@@ -386,6 +434,8 @@ async def build_report(
         ),
         by_year=year_counts(corpus),
         by_objection=objection_counts(corpus.criticisms),
+        by_year_objection=year_objection_counts(corpus),
+        mean_severity_by_year=year_mean_severity(corpus),
         top=tuple(
             PaperRank(
                 rank=rank,
