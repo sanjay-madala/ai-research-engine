@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from datetime import datetime
 from pathlib import Path
 
 from pydantic import BaseModel, Field
@@ -21,6 +22,8 @@ from app.ingest.adapter import (
     RawRecord,
 )
 from app.ingest.coverage import normalize_decision
+from app.ingest.http import HttpFetcher, LiveSourceSettings
+from app.ingest.http_client import LiveRightsRecorder
 from app.ingest.retry import (
     ManifestMismatchError,
     PermissionDeniedError,
@@ -64,27 +67,67 @@ class SeedReview(BaseModel):
     summary: str
 
 
-class HuggingFaceSeedAdapter(BaseAdapter):
+class HuggingFaceSeedAdapter(LiveRightsRecorder, BaseAdapter):
     source_id = "IN-01"
     source_name = "hf_seed"
     adapter_version = "1.0.0"
 
     def __init__(
         self,
-        root: Path,
+        root: Path | None = None,
         *,
+        fetcher: HttpFetcher | None = None,
+        settings: LiveSourceSettings | None = None,
+        seed_url: str | None = None,
+        rights_checked_at: datetime | None = None,
         checkpoints: CheckpointStore | None = None,
         rights: RightsMatrix | None = None,
     ) -> None:
         super().__init__(checkpoints=checkpoints, rights=rights)
+        if root is None and fetcher is None:
+            raise ValueError("HuggingFaceSeedAdapter needs a payload root or a live fetcher")
+        if fetcher is not None and seed_url is None:
+            raise ValueError("live HuggingFaceSeedAdapter needs the dataset seed_url")
         self._root = root
+        self._fetcher = fetcher
+        self._settings = settings if settings is not None else LiveSourceSettings()
+        self._seed_url = seed_url
+        self._rights_checked_at = rights_checked_at
+        self._manifest_cache: bytes | None = None
         self._selected: set[str] = set()
 
+    @property
+    def is_live(self) -> bool:
+        return self._fetcher is not None
+
+    def _fixture_root(self) -> Path:
+        if self._root is None:
+            raise ValueError("recorded payloads are not available in live mode")
+        return self._root
+
+    def _read_bytes(self, relative: str) -> bytes:
+        if self._fetcher is None:
+            return (self._fixture_root() / relative).read_bytes()
+        if self._seed_url is None:
+            raise ValueError("live HuggingFaceSeedAdapter needs the dataset seed_url")
+        response = self._fetcher.get(f"{self._seed_url}/{relative}")
+        self._record_fetch(response.body, hashlib.sha256(response.body).hexdigest())
+        self.record_live_rights(relative, checked_at=self._rights_checked_at)
+        return response.body
+
+    def _manifest_bytes(self) -> bytes:
+        if self._manifest_cache is None:
+            self._manifest_cache = self._read_bytes("dataset_card.json")
+        return self._manifest_cache
+
     def manifest(self) -> DatasetCard:
-        return DatasetCard.model_validate_json((self._root / "dataset_card.json").read_bytes())
+        card = DatasetCard.model_validate_json(self._manifest_bytes())
+        if self._fetcher is not None:
+            self._record_fetch(self._manifest_bytes(), card.revision)
+        return card
 
     def _verified_bytes(self, relative: str, expected_sha256: str) -> bytes:
-        data = (self._root / relative).read_bytes()
+        data = self._read_bytes(relative)
         actual = hashlib.sha256(data).hexdigest()
         if actual != expected_sha256:
             raise SourceIntegrityError(
@@ -108,6 +151,8 @@ class HuggingFaceSeedAdapter(BaseAdapter):
         return reviews
 
     def _dataset_url(self, relative: str) -> str:
+        if self._seed_url is not None:
+            return f"{self._seed_url}/{relative}"
         card = self.manifest()
         return (
             f"https://huggingface.co/datasets/{card.dataset}"
@@ -130,9 +175,7 @@ class HuggingFaceSeedAdapter(BaseAdapter):
         start = int(effective_cursor) if effective_cursor else 0
         page = forum_ids[start : start + PAGE_SIZE]
         next_cursor = str(start + PAGE_SIZE) if start + PAGE_SIZE < len(forum_ids) else None
-        self._record_fetch(
-            (self._root / "dataset_card.json").read_bytes(), card.revision
-        )
+        self._record_fetch(self._manifest_bytes(), card.revision)
         self._cursor = next_cursor
         return DiscoveryPage(
             cursor=effective_cursor,
