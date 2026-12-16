@@ -304,3 +304,25 @@ async def test_idempotency_get_put_is_project_scoped_and_strict(
             )
         )
     assert excinfo.value.code == "idempotency_conflict"
+
+
+async def test_caught_conflict_inside_run_once_keeps_the_transaction_usable(
+    store: PostgresStore, project_id: uuid.UUID, make_work: Callable[..., Work]
+) -> None:
+    from app.shared.idempotency import IdempotencyRecord
+
+    existing = await store.works.create(make_work())
+
+    async def action() -> dict[str, object]:
+        with pytest.raises(Conflict):
+            await store.works.create(existing)
+        survivor = await store.works.create(make_work())
+        return {"survivor": str(survivor.id)}
+
+    record = IdempotencyRecord(
+        project_id=project_id, key="savepoint-key", request_digest="digest", response={}
+    )
+    response = await store.idempotency.run_once(record, action)
+
+    survivor_id = uuid.UUID(str(response["survivor"]))
+    assert await store.works.get(project_id, survivor_id) is not None

@@ -409,3 +409,91 @@ async def test_build_store_from_env_uses_the_artifact_dir(
         assert await store.artifacts.get(ref) == b"payload"
     finally:
         await store.dispose()
+
+
+async def test_ingested_version_rights_resolve_when_sealing(
+    client: AsyncClient, store: PostgresStore, project_id: uuid.UUID
+) -> None:
+    from app.ingest.corpus import FixtureCorpus
+
+    corpus = FixtureCorpus(Path(__file__).resolve().parents[1] / "fixtures" / "corpus")
+    entry = corpus.entry("openalex")
+    imported = await client.post(
+        f"/v1/projects/{project_id}/imports",
+        headers={**HEADERS, "Idempotency-Key": "import-openalex"},
+        json={
+            "source": "openalex",
+            "revision": entry.revision,
+            "manifest_digest": corpus.manifest_digest("openalex"),
+            "policy": "metadata-only",
+        },
+    )
+    assert imported.status_code == 202
+
+    versions, _ = await store.versions.list(project_id)
+    imported_versions = [version for version in versions if version.source == "openalex"]
+    assert imported_versions
+
+    sealed = await client.post(
+        snapshots_url(project_id),
+        headers={**HEADERS, "Idempotency-Key": "seal-openalex"},
+        json={"mode": "live_discovery", "filters": {"entity_types": ["versions"]}},
+    )
+    assert sealed.status_code == 201
+    assert sealed.json()["coverage"]["excluded_rights"] == {}
+    snapshot = await store.snapshots.get(project_id, uuid.UUID(sealed.json()["snapshot_id"]))
+    assert snapshot is not None
+    for version in imported_versions:
+        assert version.id in snapshot.permitted_record_ids
+
+
+async def test_claims_of_an_excluded_version_are_not_sealed(
+    client: AsyncClient,
+    store: PostgresStore,
+    project_id: uuid.UUID,
+    make_work: Callable[..., Work],
+    make_version_with_rights: Callable[..., Any],
+    make_claim: Callable[..., Claim],
+) -> None:
+    work = await store.works.create(make_work())
+    quarantined = await make_version_with_rights(
+        work.id, state=SourceVersionState.QUARANTINED
+    )
+    claim = await store.claims.create(make_claim(quarantined.id))
+
+    response = await client.post(
+        snapshots_url(project_id),
+        headers=HEADERS,
+        json={"mode": "live_discovery", "filters": {"entity_types": ["claims"]}},
+    )
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["coverage"]["excluded_version_blocked"] == 1
+    snapshot = await store.snapshots.get(project_id, uuid.UUID(body["snapshot_id"]))
+    assert snapshot is not None
+    assert claim.id not in snapshot.permitted_record_ids
+
+
+async def test_claims_of_a_permitted_version_are_sealed(
+    client: AsyncClient,
+    store: PostgresStore,
+    project_id: uuid.UUID,
+    make_work: Callable[..., Work],
+    make_version_with_rights: Callable[..., Any],
+    make_claim: Callable[..., Claim],
+) -> None:
+    work = await store.works.create(make_work())
+    permitted = await make_version_with_rights(work.id)
+    claim = await store.claims.create(make_claim(permitted.id))
+
+    response = await client.post(
+        snapshots_url(project_id),
+        headers=HEADERS,
+        json={"mode": "live_discovery", "filters": {"entity_types": ["claims"]}},
+    )
+
+    assert response.status_code == 201
+    snapshot = await store.snapshots.get(project_id, uuid.UUID(response.json()["snapshot_id"]))
+    assert snapshot is not None
+    assert claim.id in snapshot.permitted_record_ids

@@ -39,6 +39,9 @@ from app.domain.types import (
     Version,
     Work,
 )
+from app.ingest.corpus import FixtureCorpus
+from app.ingest.rights_matrix import canonical_rights_json, rights_record_id
+from app.shared.rights import RightsRecord
 from app.store.artifacts import LocalFileArtifactStore
 from app.store.models import Base
 from app.store.postgres import PostgresStore
@@ -48,6 +51,7 @@ DATABASE_URL = os.environ.get(
     "postgresql+asyncpg://secondlook:secondlook@localhost:54329/secondlook_a",
 )
 BACKEND_ROOT = Path(__file__).resolve().parents[2]
+FIXTURE_CORPUS = BACKEND_ROOT / "tests" / "fixtures" / "corpus"
 
 
 @pytest.fixture(scope="session")
@@ -98,6 +102,7 @@ async def client(store: PostgresStore) -> AsyncIterator[AsyncClient]:
 
     app = create_app()
     app.state.store = store
+    app.state.corpus = FixtureCorpus(FIXTURE_CORPUS)
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as http_client:
         yield http_client
@@ -184,9 +189,13 @@ def make_version_with_rights(
     project_id: uuid.UUID,
     make_version: Callable[..., Version],
 ) -> Callable[..., Any]:
-    """Create a version the way the ingest route does: metadata artifact with
-    per-use rights records, an audit event carrying its digest, and
-    ``Version.rights_id`` pointing at that event."""
+    """Create a version the way the ingest route does.
+
+    Rights records are stored as content-addressed artefacts, the audit event
+    carries ``rights_id``/``rights_digest``/``metadata_digest``, and
+    ``Version.rights_id`` is the content-addressed rights-record id - never
+    the audit event id.
+    """
 
     async def _make(
         work_id: uuid.UUID,
@@ -206,20 +215,23 @@ def make_version_with_rights(
             RightsUse.MODEL_PROCESSING,
             RightsUse.EXCERPTING,
         )
-        rights = [
-            {
-                "use": use.value,
-                "decision": decisions.get(use, RightsDecision.ALLOWED).value,
-                "basis": "integration fixture",
-                "checked_at": datetime(2026, 1, 1, tzinfo=UTC).isoformat(),
-                "responsible_role": "curator",
-            }
+        records = tuple(
+            RightsRecord(
+                use=use,
+                decision=decisions.get(use, RightsDecision.ALLOWED),
+                basis="integration fixture",
+                checked_at=datetime(2026, 1, 1, tzinfo=UTC),
+                responsible_role="curator",
+            )
             for use in uses
-        ]
-        reference = await store.artifacts.put(
-            json.dumps({"rights": rights}).encode(), "application/json"
         )
-        event = await store.audit.append(
+        rights_payload = canonical_rights_json(records)
+        rights_ref = await store.artifacts.put(rights_payload.encode(), "application/json")
+        metadata_ref = await store.artifacts.put(
+            json.dumps({"rights": json.loads(rights_payload)}).encode(), "application/json"
+        )
+        rights_id = rights_record_id(records)
+        await store.audit.append(
             AuditEvent(
                 project_id=project_id,
                 actor="test-actor",
@@ -228,11 +240,18 @@ def make_version_with_rights(
                 entity_id=version.id,
                 prior_revision=0,
                 operation="corpus.imported",
-                reason=json.dumps({"metadata_digest": reference.digest}),
+                reason=json.dumps(
+                    {
+                        "metadata_digest": metadata_ref.digest,
+                        "rights_digest": rights_ref.digest,
+                        "rights_id": str(rights_id),
+                    },
+                    sort_keys=True,
+                ),
                 correlation_id=uuid.uuid4(),
             )
         )
-        version = version.model_copy(update={"rights_id": event.id})
+        version = version.model_copy(update={"rights_id": rights_id})
         return await store.versions.create(version)
 
     return _make

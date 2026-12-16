@@ -178,11 +178,17 @@ class PostgresRepository[T: MutableRecord]:
         return record
 
     async def create_in_session(self, session: AsyncSession, record: T) -> T:
-        """Insert inside a caller-owned transaction (no commit)."""
+        """Insert inside a caller-owned transaction (no commit).
+
+        The insert runs in a savepoint so a unique-key failure can be caught as
+        ``Conflict`` without poisoning the surrounding transaction (e.g. the
+        ambient transaction opened by ``run_once``).
+        """
         try:
-            await session.execute(
-                self._table.insert().values(**self._insert_values(record))
-            )
+            async with session.begin_nested():
+                await session.execute(
+                    self._table.insert().values(**self._insert_values(record))
+                )
         except IntegrityError as exc:
             raise Conflict(
                 "duplicate_record",

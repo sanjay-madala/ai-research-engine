@@ -68,8 +68,10 @@ COLLECTIONS = (
 ALLOWED_FILTERS = frozenset({"entity_types", "ids"})
 INDEX_VERSION = "index-v1"
 
-# Uses that a sealed evidence snapshot implies: discovery reads it, models and
-# exports process it, and it is stored locally.
+# Uses that a sealed evidence snapshot implies (ruling R16): discovery reads
+# it, models and exports process it, and it is stored locally. execution,
+# external_model_transfer and redistribution are not implied by an internal
+# pilot snapshot.
 SNAPSHOT_USES: tuple[RightsUse, ...] = (
     RightsUse.METADATA_INDEXING,
     RightsUse.LOCAL_STORAGE,
@@ -196,41 +198,59 @@ async def _collect_records(
     return collected
 
 
+async def _artifact_json(store: Store, digest: str) -> Any:
+    try:
+        payload = await store.artifacts.get(
+            ArtifactRef(digest=digest, size=0, content_type="application/json")
+        )
+    except FileNotFoundError:
+        return None
+    try:
+        return json.loads(payload)
+    except json.JSONDecodeError:
+        return None
+
+
 async def _version_rights(
     store: Store, project_id: uuid.UUID, version: Version
 ) -> tuple[RightsRecord, ...]:
     """Resolve the durable per-use rights records recorded at import.
 
-    Ingest stores the rights declaration in the metadata artefact and points
-    ``Version.rights_id`` at the audit event whose reason carries that
-    artefact's digest. Missing or unreadable data stays unknown.
+    Ingest stores the canonical rights JSON as a content-addressed artefact and
+    sets ``Version.rights_id`` to its content-addressed record id (not an audit
+    event id); the audit event's reason carries ``rights_id``, ``rights_digest``
+    and ``metadata_digest``. Missing or unreadable data stays unknown.
     """
     if version.rights_id is None:
         return ()
     events = await store.audit.list_for(project_id, version.id)
-    event = next((item for item in events if item.id == version.rights_id), None)
-    if event is None:
+    reason: dict[str, Any] | None = None
+    for event in events:
+        try:
+            candidate = json.loads(event.reason)
+        except (TypeError, json.JSONDecodeError):
+            continue
+        if not isinstance(candidate, dict):
+            continue
+        if event.id == version.rights_id or candidate.get("rights_id") == str(version.rights_id):
+            reason = candidate
+            break
+    if reason is None:
         return ()
-    try:
-        reason = json.loads(event.reason)
-    except (TypeError, json.JSONDecodeError):
-        return ()
-    metadata_digest = reason.get("metadata_digest") if isinstance(reason, dict) else None
-    if not isinstance(metadata_digest, str):
-        return ()
-    try:
-        payload = await store.artifacts.get(
-            ArtifactRef(digest=metadata_digest, size=0, content_type="application/json")
-        )
-    except FileNotFoundError:
-        return ()
-    try:
-        document = json.loads(payload)
-    except json.JSONDecodeError:
-        return ()
-    entries = document.get("rights", ()) if isinstance(document, dict) else ()
+
+    entries: Any = ()
+    rights_digest = reason.get("rights_digest")
+    if isinstance(rights_digest, str):
+        entries = await _artifact_json(store, rights_digest)
+    if not entries:
+        metadata_digest = reason.get("metadata_digest")
+        if isinstance(metadata_digest, str):
+            document = await _artifact_json(store, metadata_digest)
+            if isinstance(document, dict):
+                entries = document.get("rights", ())
+
     records: list[RightsRecord] = []
-    for entry in entries:
+    for entry in entries if isinstance(entries, list) else ():
         try:
             records.append(
                 RightsRecord(
@@ -267,8 +287,17 @@ async def _seal_snapshot(
     body: SnapshotRequest,
     cutoff: datetime | None,
 ) -> SnapshotResponse:
-    entity_types, id_filter = _parse_filters(body.filters)
-    collected = await _collect_records(store, project_id, entity_types)
+    requested_types, id_filter = _parse_filters(body.filters)
+    collected = await _collect_records(store, project_id, requested_types)
+    # Read every version regardless of the requested entity types: derived
+    # records carry a version_id and must never outlive a version that is not
+    # permitted in this snapshot.
+    all_versions = [
+        record
+        for _, record in await _collect_records(store, project_id, ["versions"])
+        if isinstance(record, Version)
+    ]
+    versions_requested = "versions" in requested_types
 
     record_hashes: dict[str, str] = {}
     by_type: dict[str, int] = {}
@@ -278,6 +307,7 @@ async def _seal_snapshot(
     excluded_ineligible_state = 0
     excluded_rights: dict[str, int] = {}
     excluded_versions: set[uuid.UUID] = set()
+    known_versions: set[uuid.UUID] = set()
     excluded_version_blocked = 0
 
     def time_eligible(record: MutableRecord) -> bool:
@@ -293,26 +323,37 @@ async def _seal_snapshot(
             return False
         return True
 
-    # Versions first: their eligibility and rights also gate derived records.
-    for name, record in collected:
-        if not isinstance(record, Version):
-            continue
-        if id_filter is not None and record.id not in id_filter:
+    for version in all_versions:
+        known_versions.add(version.id)
+        selected = versions_requested and (id_filter is None or version.id in id_filter)
+        if versions_requested and not selected:
             excluded_by_filter += 1
+        public_time = record_public_time(version)
+        if cutoff is not None:
+            if public_time is None:
+                excluded_versions.add(version.id)
+                if selected:
+                    excluded_unavailable += 1
+                continue
+            if public_time > cutoff:
+                excluded_versions.add(version.id)
+                if selected:
+                    excluded_post_cutoff += 1
+                continue
+        if not benchmark_eligible([version]):
+            excluded_versions.add(version.id)
+            if selected:
+                excluded_ineligible_state += 1
             continue
-        if not time_eligible(record):
-            continue
-        if not benchmark_eligible([record]):
-            excluded_ineligible_state += 1
-            excluded_versions.add(record.id)
-            continue
-        blocker = _rights_blocker(await _version_rights(store, project_id, record))
+        blocker = _rights_blocker(await _version_rights(store, project_id, version))
         if blocker is not None:
-            excluded_rights[blocker] = excluded_rights.get(blocker, 0) + 1
-            excluded_versions.add(record.id)
+            excluded_versions.add(version.id)
+            if selected:
+                excluded_rights[blocker] = excluded_rights.get(blocker, 0) + 1
             continue
-        record_hashes[str(record.id)] = record_hash(record)
-        by_type[name] = by_type.get(name, 0) + 1
+        if selected:
+            record_hashes[str(version.id)] = record_hash(version)
+            by_type["versions"] = by_type.get("versions", 0) + 1
 
     for name, record in collected:
         if isinstance(record, Version):
@@ -322,7 +363,10 @@ async def _seal_snapshot(
             continue
         if not time_eligible(record):
             continue
-        if getattr(record, "version_id", None) in excluded_versions:
+        linked_version = getattr(record, "version_id", None)
+        if linked_version is not None and (
+            linked_version in excluded_versions or linked_version not in known_versions
+        ):
             excluded_version_blocked += 1
             continue
         record_hashes[str(record.id)] = record_hash(record)
