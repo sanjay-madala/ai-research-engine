@@ -76,7 +76,7 @@ QA_RESPONSE_SCHEMA: dict[str, object] = {
         "answer": {"type": "string"},
         "citations": {"type": "array", "items": {"type": "string"}},
     },
-    "required": ["answer", "citations"],
+    "required": ["answer"],
     "additionalProperties": False,
 }
 
@@ -496,7 +496,8 @@ class AnalysisWorkspace:
 def _qa_prompt(question: str, packed: str) -> str:
     return (
         "Answer the question using only the evidence below. "
-        "Cite the rank of every dossier you rely on in the citations array.\n\n"
+        "Cite the rank of every dossier you rely on in the citations array. "
+        'Respond with JSON exactly like {"answer": "<text>", "citations": ["<rank>"]}.\n\n'
         f"Question: {question}\n\n"
         f"{packed}"
     )
@@ -508,7 +509,7 @@ def _parse_answer(structured: dict[str, object] | None) -> tuple[str, list[str]]
             "invalid_model_output", "the model returned no structured answer", field="answer"
         )
     answer = structured.get("answer")
-    citations = structured.get("citations")
+    citations = structured.get("citations", [])
     if not isinstance(answer, str) or not answer.strip():
         raise InvalidScientificInput(
             "invalid_model_output", "the model answer is missing or empty", field="answer"
