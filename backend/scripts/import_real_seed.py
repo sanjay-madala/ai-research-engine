@@ -22,6 +22,7 @@ from pathlib import Path
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.ingest.real_seed import RealSeedCorpus, RealSeedImporter
+from app.store.artifacts import LocalFileArtifactStore
 from app.store.postgres import PostgresStore
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -32,6 +33,7 @@ DEFAULT_DATABASE_URL = (
 )
 DEFAULT_PROJECT = "real-seed"
 DEFAULT_REPORT = REPO_ROOT / ".superpowers" / "reports" / "task-H-import.json"
+DEFAULT_ARTIFACTS_DIR = REPO_ROOT / "scratch" / "artifacts" / "real-seed"
 
 
 def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -43,6 +45,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--project-name", default=DEFAULT_PROJECT)
     parser.add_argument("--project-id", type=uuid.UUID, default=None)
     parser.add_argument("--report", type=Path, default=DEFAULT_REPORT)
+    parser.add_argument("--artifacts-dir", type=Path, default=DEFAULT_ARTIFACTS_DIR)
     parser.add_argument(
         "--migrate", action="store_true", help="apply the Alembic migrations before importing"
     )
@@ -67,7 +70,10 @@ async def _run(args: argparse.Namespace) -> dict[str, object]:
     )
     engine = create_async_engine(args.database_url)
     try:
-        store = PostgresStore(async_sessionmaker(engine, expire_on_commit=False))
+        store = PostgresStore(
+            async_sessionmaker(engine, expire_on_commit=False),
+            artifacts=LocalFileArtifactStore(args.artifacts_dir),
+        )
         report = await RealSeedImporter(store, project_id=project_id).import_corpus(
             RealSeedCorpus(args.seed_dir)
         )
