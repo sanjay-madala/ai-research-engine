@@ -57,7 +57,7 @@ make verify        # backend: ruff + mypy strict + pytest; web: typecheck + vite
 Integration tests run against a real PostgreSQL database:
 `DATABASE_URL=postgresql+asyncpg://secondlook:secondlook@localhost:54329/secondlook_test cd backend && uv run pytest tests/integration`.
 
-## What this slice does
+## What the engine does
 
 - Imports a pinned corpus (fixture-first adapters), reconciles manifests and
   counts, records per-artefact rights, and reports every exclusion.
@@ -73,14 +73,25 @@ Integration tests run against a real PostgreSQL database:
 - Ships two independently written inventory oracles that agree on the §17
   fixture and randomized cases.
 - Serves decision briefs, candidate lists and a claim viewer in the web app.
+- Fetches live sources: arXiv and OpenAlex over their public APIs, OpenReview
+  with `OPENREVIEW_TOKEN` (anonymous calls hit a bot challenge), HF seed over
+  public HTTP; recorded payloads remain the default test path.
+- Parses real PDFs with pypdf text and pdfplumber tables, plus a GROBID TEI
+  adapter behind `GROBID_URL`.
+- Packs long-context requests per spec §8.1 (manifest, mechanism partitioning,
+  cost cap) and ships a provider-neutral OpenAI-compatible model gateway with
+  registered tokenizers and usage accounting.
 
-## Not in this slice
+## Not yet wired
 
 Deferred by `docs/contracts/api-contract.md`: run execution and cancellation,
 finding reviews, evaluation locking and exports; real login (dev auth via
-`X-Actor`/`X-Role`); real LLM calls (model tasks run behind a `ModelCaller`
-protocol with a deterministic fixture implementation); PDF parsing (text
-fixtures only); Playwright E2E. Import job status is process-local.
+`X-Actor`/`X-Role`); Playwright E2E. Import job status is process-local.
+
+The live fetcher, PDF parsers, context packer and model gateway are libraries
+with no production caller yet (documented in R17-R19); real model calls
+require `SL_MODEL_API_KEY`, and the live source smoke tests run only with
+`SL_LIVE=1`.
 
 ## Contracts
 
