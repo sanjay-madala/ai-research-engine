@@ -294,7 +294,9 @@ async def test_disposition_shortlist_with_comparison_routes_to_replication(
     client: AsyncClient, memory_store: InMemoryStore, project_id: uuid.UUID
 ) -> None:
     snapshot = await _seed_snapshot(memory_store, project_id)
-    candidate = _candidate(project_id, snapshot.id)
+    candidate = _candidate(project_id, snapshot.id).model_copy(
+        update={"abstain_reason": "earlier gate reason"}
+    )
     await memory_store.candidates.create(candidate)
     comparison_id = str(uuid.uuid4())
     response = await client.post(
@@ -313,6 +315,7 @@ async def test_disposition_shortlist_with_comparison_routes_to_replication(
     assert body["candidate"]["revision"] == 2
     stored = await memory_store.candidates.get(project_id, candidate.id)
     assert stored is not None and stored.status is CandidateStatus.SHORTLISTED
+    assert stored.abstain_reason is None
     events = await memory_store.audit.list_for(project_id, candidate.id)
     assert len(events) == 1
     assert events[0].prior_revision == 1
@@ -335,6 +338,9 @@ async def test_disposition_duplicate_closes_candidate(
     )
     assert response.status_code == 200
     assert response.json()["routed_to"] == "closed"
+    stored = await memory_store.candidates.get(project_id, candidate.id)
+    assert stored is not None
+    assert stored.abstain_reason == "same experiment exists"
 
 
 async def test_disposition_rejects_bad_decision_and_empty_reason(

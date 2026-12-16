@@ -82,6 +82,9 @@ def plan_disposition(
             "revision": record.new_revision,
             "updated_at": record.timestamp,
             "actor": actor,
+            "abstain_reason": (
+                reason if decision in CLOSING_STATUSES or decision is CandidateStatus.DEFERRED else None
+            ),
         }
     )
     if decision in CLOSING_STATUSES:
