@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 import httpx
 
 from app.domain.types import RightsDecision, RightsUse, utc_now
+from app.ingest.adapter import Checkpoint, CheckpointStore
 from app.ingest.http import (
     FetchError,
     FetchResponse,
@@ -28,11 +29,17 @@ from app.ingest.http import (
     TransientFetchError,
 )
 from app.ingest.retry import PermissionDeniedError as SourcePermissionDenied
-from app.ingest.rights_matrix import RightsMatrix
+from app.ingest.rights_matrix import RightsMatrix, aggregate_status
 from app.shared.rights import RightsRecord
 
 Sleep = Callable[[float], None]
 Clock = Callable[[], float]
+
+CHECKPOINT_USES: tuple[RightsUse, ...] = (
+    RightsUse.METADATA_INDEXING,
+    RightsUse.LOCAL_STORAGE,
+)
+"""The uses an import needs; the checkpoint reports their aggregate decision."""
 
 PUBLIC_API_TERMS: Mapping[str, str] = {
     "arxiv": "arXiv API terms of use",
@@ -271,6 +278,8 @@ class LiveRightsRecorder:
 
     source_name: str
     _rights: RightsMatrix | None
+    _checkpoints: CheckpointStore
+    _last_rights_artefact: str | None = None
 
     def record_live_rights(
         self,
@@ -289,7 +298,20 @@ class LiveRightsRecorder:
         ):
             if record.use not in existing:
                 matrix.record(artefact_id, record)
+        self._last_rights_artefact = artefact_id
         return matrix.records(artefact_id)
+
+    def _with_live_rights(self, checkpoint: Checkpoint) -> Checkpoint:
+        """Replace the source-level status with the decision recorded for the last artefact."""
+        artefact_id = self._last_rights_artefact
+        if self._rights is None or artefact_id is None:
+            return checkpoint
+        status = aggregate_status(self._rights.records(artefact_id), CHECKPOINT_USES)
+        if status is checkpoint.rights_status:
+            return checkpoint
+        updated = checkpoint.model_copy(update={"rights_status": status})
+        self._checkpoints.put(updated)
+        return updated
 
     def rights_for(self, artefact_id: str) -> tuple[RightsRecord, ...]:
         if self._rights is None:

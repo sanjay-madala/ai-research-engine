@@ -14,7 +14,7 @@ from app.ingest.http import LiveSourceSettings, PermissionDenied
 from app.ingest.http_client import HttpxFetcher
 from app.ingest.retry import VersionUnavailableError
 from app.ingest.rights_matrix import RightsMatrix
-from app.shared.rights import require_right
+from app.shared.rights import RightsRecord, require_right
 
 FIXTURE_ROOT = Path(__file__).resolve().parents[1] / "fixtures" / "corpus" / "arxiv"
 V1_XML = (FIXTURE_ROOT / "2401.01234v1.xml").read_bytes()
@@ -247,3 +247,47 @@ async def test_live_discovery_records_rights_for_each_listed_artefact() -> None:
     assert matrix.decision("2401.05678v1", RightsUse.MODEL_PROCESSING) is (
         RightsDecision.UNKNOWN
     )
+
+
+def _rights_adapter(matrix: RightsMatrix) -> ArxivAdapter:
+    settings = LiveSourceSettings()
+    return ArxivAdapter(
+        None,
+        fetcher=HttpxFetcher(settings, sleep=lambda _: None),
+        settings=settings,
+        rights=matrix,
+        rights_checked_at=CHECKED,
+    )
+
+
+@respx.mock
+async def test_checkpoint_reports_the_recorded_rights_decision() -> None:
+    respx.get(API).mock(return_value=httpx.Response(200, content=V1_XML))
+    adapter = _rights_adapter(RightsMatrix())
+
+    await adapter.fetch_version("2401.01234", "v1")
+    checkpoint = adapter.checkpoint()
+
+    assert checkpoint.rights_status is RightsDecision.ALLOWED
+    assert adapter.checkpoints.get("arxiv") == checkpoint
+
+
+@respx.mock
+async def test_checkpoint_reports_a_denied_decision_rather_than_allowed() -> None:
+    respx.get(API).mock(return_value=httpx.Response(200, content=V1_XML))
+    matrix = RightsMatrix()
+    matrix.record(
+        "2401.01234v1",
+        RightsRecord(
+            use=RightsUse.METADATA_INDEXING,
+            decision=RightsDecision.DENIED,
+            basis="test denial",
+            checked_at=CHECKED,
+            responsible_role="curator",
+        ),
+    )
+    adapter = _rights_adapter(matrix)
+
+    await adapter.fetch_version("2401.01234", "v1")
+
+    assert adapter.checkpoint().rights_status is RightsDecision.DENIED

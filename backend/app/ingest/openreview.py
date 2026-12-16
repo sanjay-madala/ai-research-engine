@@ -21,6 +21,7 @@ from typing import Any
 
 from app.ingest.adapter import (
     BaseAdapter,
+    Checkpoint,
     CheckpointStore,
     DiscoveryPage,
     NormalizedRecord,
@@ -368,3 +369,6 @@ class OpenReviewAdapter(LiveRightsRecorder, BaseAdapter):
                 "number": note.get("number"),
             },
         )
+
+    def checkpoint(self) -> Checkpoint:
+        return self._with_live_rights(super().checkpoint())

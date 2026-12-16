@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from app.ingest.adapter import (
     BaseAdapter,
+    Checkpoint,
     CheckpointStore,
     DiscoveryPage,
     NormalizedRecord,
@@ -387,6 +388,10 @@ class OpenAlexAdapter(LiveRightsRecorder, BaseAdapter):
                 "references": list(work.referenced_works),
             },
         )
+
+
+    def checkpoint(self) -> Checkpoint:
+        return self._with_live_rights(super().checkpoint())
 
 
 __all__ = [

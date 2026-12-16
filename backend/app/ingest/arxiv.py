@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from app.ingest.adapter import (
     BaseAdapter,
+    Checkpoint,
     CheckpointStore,
     DiscoveryPage,
     NormalizedRecord,
@@ -306,3 +307,6 @@ class ArxivAdapter(LiveRightsRecorder, BaseAdapter):
                 "summary": data["summary"],
             },
         )
+
+    def checkpoint(self) -> Checkpoint:
+        return self._with_live_rights(super().checkpoint())

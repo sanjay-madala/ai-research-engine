@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 
 from app.ingest.adapter import (
     BaseAdapter,
+    Checkpoint,
     CheckpointStore,
     DiscoveryPage,
     NormalizedRecord,
@@ -282,3 +283,6 @@ class HuggingFaceSeedAdapter(LiveRightsRecorder, BaseAdapter):
                     url=url,
                 )
         raise VersionUnavailableError(f"no code artefact recorded for {forum_id}")
+
+    def checkpoint(self) -> Checkpoint:
+        return self._with_live_rights(super().checkpoint())
