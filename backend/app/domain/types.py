@@ -397,7 +397,21 @@ class Candidate(MutableRecord):
     nearest_work_ids: tuple[uuid.UUID, ...] = ()
     score_factors: dict[Factor, int | None] = Field(default_factory=dict)
     score: float | None = None
+    band: ScoreBand | None = None
+    abstain_reason: str | None = None
+    confidence_low: float | None = None
+    confidence_high: float | None = None
     status: CandidateStatus = CandidateStatus.DRAFT
+
+
+class VersionDifference(BaseModel):
+    """Claim-level difference between two versions of a work (spec section 6.2)."""
+
+    model_config = ConfigDict(frozen=True)
+
+    version_id: uuid.UUID
+    status: VersionClaimStatus
+    summary: str = Field(min_length=1)
 
 
 class SearchLog(MutableRecord):

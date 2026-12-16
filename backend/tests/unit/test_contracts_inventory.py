@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from decimal import Decimal
 
+import pytest
+
 from app.experiment.inventory import (
     Forecast,
     InventoryFacts,
@@ -92,3 +94,19 @@ def test_naive_mean_over_messages_falsely_expedites() -> None:
 def test_packaging_depends_only_on_fragile_flag() -> None:
     facts = InventoryFacts(stock=D(80), forecasts=(Forecast("A", 1, D(10)),), fragile=False)
     assert decide_max_policy(facts).protective_packaging is False
+
+
+def test_empty_forecast_stream_is_undefined() -> None:
+    facts = InventoryFacts(stock=D(80), forecasts=(), fragile=False)
+    with pytest.raises(ValueError):
+        decide_max_policy(facts)
+
+
+def test_conflicting_same_revision_values_fail_closed() -> None:
+    facts = InventoryFacts(
+        stock=D(80),
+        forecasts=(Forecast("A", 1, D(120)), Forecast("A", 1, D(90))),
+        fragile=False,
+    )
+    with pytest.raises(ValueError):
+        decide_max_policy(facts)

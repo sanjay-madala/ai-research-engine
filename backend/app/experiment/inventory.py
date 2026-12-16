@@ -48,11 +48,15 @@ EXPEDITE_THRESHOLD = Decimal(30)
 
 
 def latest_per_root(forecasts: tuple[Forecast, ...]) -> dict[str, Decimal]:
+    if not forecasts:
+        raise ValueError("an empty forecast stream has no defined demand")
     latest: dict[str, Forecast] = {}
     for forecast in forecasts:
         current = latest.get(forecast.root_id)
         if current is None or forecast.revision > current.revision:
             latest[forecast.root_id] = forecast
+        elif forecast.revision == current.revision and forecast.value != current.value:
+            raise ValueError(f"conflicting values for {forecast.root_id} revision {forecast.revision}")
     return {root: forecast.value for root, forecast in latest.items()}
 
 

@@ -23,7 +23,7 @@ one-line registration; only the orchestrator edits `app/api/router.py`.
 | POST `/snapshots` | A | `{"mode", "cutoff", "filters", "rights_version"}` | 201 `{"snapshot_id", "manifest_digest", "sealed_at", "coverage": {...}}` |
 | GET `/audit/{entity_id}` | A | – | `{"events": [AuditEvent...]}` |
 | GET `/works/{work_id}/timeline` | C | – | `{"work_id", "versions": [...], "claim_differences": [...]}` |
-| GET `/claims/{claim_id}/evidence` | C | – | `{"claim": Claim, "supporting": [EvidenceSpan], "opposing": [EvidenceSpan], "objections": [Criticism]}` |
+| GET `/claims/{claim_id}/evidence` | C | – | `{"claim": Claim, "supporting": [EvidenceSpan], "opposing": [EvidenceSpan], "objections": [Criticism], "official_decision": str \| null, "replies": [Criticism], "version_differences": [VersionDifference]}` |
 | POST `/relations/{relation_id}/adjudications` | C | `{"verdict", "reason", "evidence_ids"}` | `{"relation": Relation, "stale_dependants": [...]}` |
 | POST `/discovery-runs` | D | `{"snapshot_id", "mode", "arm", "strategies", "model_policy", "limit", "max_cost_usd", "allow_live_search", "seed"}` | 202 `{"job_id", "status_url", "token_forecast", "reserved_usd"}` |
 | GET `/candidates` | D | query `status, strategy, min_score, cursor, limit` | `{"items": [Candidate...], "next_cursor", "snapshot_id"}` |
@@ -43,3 +43,5 @@ spec days 41–90 and are out of slice 1.
 - A registered protocol is immutable: a second register call is 409 `already_registered` unless the payload digest matches (idempotent replay).
 - Candidate dispositions are one of the `CandidateStatus` values and record a reason.
 - `POST /snapshots` in `historical_replay` mode requires a cutoff; the manifest digest covers permitted record IDs and their hashes.
+- Candidates carry `band`, `abstain_reason` and `confidence_low`/`confidence_high` (the score range for disputed factors). The brief renders estimated hours and spend ceiling as "pending protocol draft" when no protocol exists; never invent those numbers.
+- `official_decision` is the venue decision string for the claim's version, `replies` are author responses linked to the claim's objections, and `version_differences` carry the claim-level classification per related version (spec §6.2).
