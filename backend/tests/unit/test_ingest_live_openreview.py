@@ -13,6 +13,7 @@ from app.domain.types import DecisionCategory, RightsDecision, RightsUse
 from app.ingest.http import LiveSourceSettings, PermissionDenied
 from app.ingest.http_client import HttpxFetcher
 from app.ingest.openreview import OpenReviewAdapter
+from app.ingest.retry import PermissionDeniedError as SourcePermissionDenied
 from app.ingest.retry import VersionUnavailableError
 from app.ingest.rights_matrix import RightsMatrix
 
@@ -167,6 +168,7 @@ def test_without_token_reports_the_bot_challenge_without_any_request() -> None:
     message = str(excinfo.value)
     assert "bot challenge" in message
     assert "OPENREVIEW_TOKEN" in message
+    assert isinstance(excinfo.value, SourcePermissionDenied)
 
 
 @respx.mock

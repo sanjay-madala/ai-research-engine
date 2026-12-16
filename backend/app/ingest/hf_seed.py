@@ -24,10 +24,9 @@ from app.ingest.adapter import (
 )
 from app.ingest.coverage import normalize_decision
 from app.ingest.http import HttpFetcher, LiveSourceSettings
-from app.ingest.http_client import LiveRightsRecorder, resolve_settings
+from app.ingest.http_client import LiveRightsRecorder, PermissionDeniedError, resolve_settings
 from app.ingest.retry import (
     ManifestMismatchError,
-    PermissionDeniedError,
     SourceIntegrityError,
     VersionUnavailableError,
 )

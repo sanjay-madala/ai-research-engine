@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -12,6 +13,7 @@ import respx
 from app.domain.types import RightsDecision, RightsUse
 from app.ingest.hf_seed import HuggingFaceSeedAdapter
 from app.ingest.http import LiveSourceSettings
+from app.ingest.http import PermissionDenied as HttpPermissionDenied
 from app.ingest.http_client import HttpxFetcher
 from app.ingest.retry import ManifestMismatchError, SourceIntegrityError
 from app.ingest.rights_matrix import RightsMatrix
@@ -185,3 +187,11 @@ async def test_live_seed_url_must_be_pinned_to_the_manifest_revision() -> None:
 
     with pytest.raises(ManifestMismatchError):
         await adapter.discover()
+
+
+async def test_deferred_code_download_raises_the_contract_permission_error() -> None:
+    fixture_root = Path(__file__).resolve().parents[1] / "fixtures" / "corpus" / "hf_seed"
+    adapter = HuggingFaceSeedAdapter(fixture_root)
+
+    with pytest.raises(HttpPermissionDenied):
+        await adapter.fetch_code("paper-1001")

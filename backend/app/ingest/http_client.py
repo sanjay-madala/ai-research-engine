@@ -27,6 +27,7 @@ from app.ingest.http import (
     RetryPolicy,
     TransientFetchError,
 )
+from app.ingest.retry import PermissionDeniedError as SourcePermissionDenied
 from app.ingest.rights_matrix import RightsMatrix
 from app.shared.rights import RightsRecord
 
@@ -75,6 +76,14 @@ def _retry_after(headers: Mapping[str, str]) -> float | None:
     except ValueError:
         return None
     return seconds if seconds >= 0 else None
+
+
+class PermissionDeniedError(PermissionDenied, SourcePermissionDenied):
+    """The one permission-denied error: the HTTP contract class and a source error.
+
+    A handler catching either ``app.ingest.http.PermissionDenied`` or
+    ``app.ingest.retry.PermissionDeniedError`` catches it.
+    """
 
 
 class RateLimited(TransientFetchError):

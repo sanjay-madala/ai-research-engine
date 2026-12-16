@@ -28,7 +28,7 @@ from app.ingest.adapter import (
 )
 from app.ingest.coverage import normalize_decision
 from app.ingest.http import HttpFetcher, LiveSourceSettings, PermissionDenied
-from app.ingest.http_client import LiveRightsRecorder, resolve_settings
+from app.ingest.http_client import LiveRightsRecorder, PermissionDeniedError, resolve_settings
 from app.ingest.retry import VersionUnavailableError
 from app.ingest.rights_matrix import RightsMatrix
 
@@ -114,11 +114,14 @@ class OpenReviewAdapter(LiveRightsRecorder, BaseAdapter):
         if fetcher is None:
             raise ValueError("no live fetcher configured")
         if not self._settings.openreview_token:
-            raise PermissionDenied(
+            raise PermissionDeniedError(
                 "OpenReview answers anonymous API calls with a bot challenge (403); "
                 "set OPENREVIEW_TOKEN to fetch live"
             )
-        response = fetcher.get(f"{self._settings.openreview_base_url}/notes", params=params)
+        try:
+            response = fetcher.get(f"{self._settings.openreview_base_url}/notes", params=params)
+        except PermissionDenied as exc:
+            raise PermissionDeniedError(str(exc), status=exc.status) from exc
         data: dict[str, Any] = json.loads(response.body)
         notes = [dict(note) for note in data.get("notes") or ()]
         self._record_fetch(response.body, hashlib.sha256(response.body).hexdigest())
