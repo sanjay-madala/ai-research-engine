@@ -3,12 +3,14 @@
 Usage:
   cd backend && uv run python -m scripts.run_analysis \
       --project-id <uuid> --out ../scratch/analysis [--top-n 10] \
-      [--exclusions report.json]
+      [--exclusions report.json] [--seed-dir ../scratch/hf-seed]
 
 ``DATABASE_URL`` selects the database (default: the slice database from
 ``app/runtime.py``). ``--exclusions`` reads the importer's JSON report, either
 a flat ``{reason: count}`` object or an object with an ``exclusions`` key, and
-passes its counts through to ``report.json``.
+passes its counts through to ``report.json``. ``--seed-dir`` joins display
+titles from the seed's ``manifest.jsonl``, since the frozen ``Work`` model has
+no title field.
 """
 
 from __future__ import annotations
@@ -36,6 +38,20 @@ def load_exclusions(path: Path | None) -> dict[str, int] | None:
     return {str(reason): int(count) for reason, count in payload.items()}
 
 
+def load_titles(seed_dir: Path | None) -> dict[str, str] | None:
+    if seed_dir is None:
+        return None
+    titles: dict[str, str] = {}
+    for line in (seed_dir / "manifest.jsonl").read_text().splitlines():
+        if not line.strip():
+            continue
+        row = json.loads(line)
+        forum, title = row.get("forum"), row.get("title")
+        if isinstance(forum, str) and isinstance(title, str) and title.strip():
+            titles[forum] = title.strip()
+    return titles
+
+
 def summary_lines(report: AnalysisReport, out_dir: Path, written: int) -> list[str]:
     years = ", ".join(f"{year}:{count}" for year, count in report.by_year.items())
     objections = ", ".join(
@@ -61,6 +77,7 @@ async def main() -> None:
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--top-n", type=int, default=10)
     parser.add_argument("--exclusions", type=Path, default=None)
+    parser.add_argument("--seed-dir", type=Path, default=None)
     args = parser.parse_args()
 
     store = build_store_from_env()
@@ -70,6 +87,7 @@ async def main() -> None:
             args.project_id,
             top_n=args.top_n,
             exclusions=load_exclusions(args.exclusions),
+            titles=load_titles(args.seed_dir),
         )
         written = export_report(report, args.out)
     finally:

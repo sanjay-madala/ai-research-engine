@@ -135,13 +135,21 @@ class Corpus:
         )
 
 
-def paper_title(work: Work) -> str:
+def paper_title(
+    work: Work, forum: str, titles: Mapping[str, str] | None = None
+) -> str:
     """Best available display title for a work.
 
     The frozen domain model has no title field on ``Work``: importers keep
     display text in ``topic``, ``public_attribution`` or an alias, so the first
-    non-empty one wins and the canonical id is the honest fallback.
+    non-empty one wins and the canonical id is the honest fallback. ``titles``
+    (keyed by forum or canonical id) lets a caller supply the real title, e.g.
+    from the source dataset's manifest.
     """
+    if titles:
+        for key in (forum, work.canonical_id):
+            if titles.get(key):
+                return titles[key]
     for value in (work.topic, work.public_attribution, *work.aliases):
         if value:
             return value
@@ -167,12 +175,15 @@ def _criticisms_by_work(corpus: Corpus) -> dict[uuid.UUID, list[Criticism]]:
     return grouped
 
 
-def rank_papers(corpus: Corpus) -> list[PaperRow]:
+def rank_papers(
+    corpus: Corpus, titles: Mapping[str, str] | None = None
+) -> list[PaperRow]:
     """Papers by summed unresolved-criticism weight, then forum ascending."""
     grouped = _criticisms_by_work(corpus)
     rows: list[PaperRow] = []
     for work in corpus.paper_works:
         submission = corpus.submissions_by_work[work.id][0]
+        forum = submission.forum or work.canonical_id
         unresolved = tuple(
             criticism
             for criticism in grouped.get(work.id, ())
@@ -182,8 +193,8 @@ def rank_papers(corpus: Corpus) -> list[PaperRow]:
             PaperRow(
                 work=work,
                 submission=submission,
-                forum=submission.forum or work.canonical_id,
-                title=paper_title(work),
+                forum=forum,
+                title=paper_title(work, forum, titles),
                 year=submission.year,
                 unresolved=unresolved,
                 weight=sum(
@@ -344,17 +355,19 @@ async def build_report(
     top_n: int = 10,
     *,
     exclusions: Mapping[str, int] | None = None,
+    titles: Mapping[str, str] | None = None,
     generated_at: datetime | None = None,
 ) -> AnalysisReport:
     """Build the report and attach the top-n dossiers for the exporter.
 
     ``exclusions`` passes through the importer report's reason counts;
-    ``generated_at`` is injectable for reproducible exports.
+    ``titles`` supplies display titles the store does not carry; ``generated_at``
+    is injectable for reproducible exports.
     """
     if top_n < 0:
         raise ValueError("top_n must be non-negative")
     corpus = await Corpus.load(store, project_id)
-    ranked = rank_papers(corpus)
+    ranked = rank_papers(corpus, titles)
     top_rows = ranked[:top_n]
     return CorpusReport(
         generated_at=generated_at if generated_at is not None else utc_now(),

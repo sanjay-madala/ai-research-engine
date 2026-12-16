@@ -400,6 +400,22 @@ async def test_exclusions_pass_through_from_the_importer_report(
     assert with_exclusions.exclusions == {"hash_mismatch": 1, "manifest_mismatch": 2}
 
 
+async def test_titles_override_supplies_display_titles(
+    memory_store: InMemoryStore, project_id: uuid.UUID
+) -> None:
+    store = memory_store
+    await add_paper(store, project_id, forum="paper-a", year=2020)
+
+    report = await build_report(
+        store,
+        project_id,
+        titles={"paper-a": "The Real Title"},
+        generated_at=FIXED_NOW,
+    )
+
+    assert report.top[0].title == "The Real Title"
+
+
 async def test_report_is_deterministic_for_the_same_corpus(
     memory_store: InMemoryStore, project_id: uuid.UUID
 ) -> None:
