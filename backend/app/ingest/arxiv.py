@@ -30,7 +30,9 @@ from app.ingest.retry import VersionUnavailableError
 from app.ingest.rights_matrix import RightsMatrix
 
 ATOM = "{http://www.w3.org/2005/Atom}"
-IDENTIFIER = re.compile(r"^(?P<base>\d{4}\.\d{4,5})(?P<version>v\d+)?$")
+NEW_STYLE = r"\d{4}\.\d{4,5}"
+LEGACY_STYLE = r"[a-zA-Z][a-zA-Z-]*(?:\.[a-zA-Z]{2})?/\d{7}"
+IDENTIFIER = re.compile(rf"^(?P<base>{NEW_STYLE}|{LEGACY_STYLE})(?P<version>v\d+)?$")
 PAGE_SIZE = 10
 
 
@@ -39,6 +41,14 @@ def parse_identifier(value: str) -> tuple[str, str | None]:
     if match is None:
         raise ValueError(f"not an arXiv identifier: {value!r}")
     return match.group("base"), match.group("version")
+
+
+def identifier_from_url(value: str) -> str:
+    """The identifier part of an arXiv URL; legacy ids keep their archive prefix."""
+    _, marker, tail = value.partition("/abs/")
+    if marker and tail:
+        return tail
+    return value.rsplit("/", 1)[-1]
 
 
 class ArxivEntry(BaseModel):
@@ -109,7 +119,7 @@ class ArxivAdapter(LiveRightsRecorder, BaseAdapter):
         expected_version: str | None = None,
     ) -> ArxivEntry:
         identifier = element.findtext(f"{ATOM}id", default="")
-        parsed_base, parsed_version = parse_identifier(identifier.rsplit("/", 1)[-1])
+        parsed_base, parsed_version = parse_identifier(identifier_from_url(identifier))
         if expected_base is not None and parsed_base != expected_base:
             raise VersionUnavailableError(
                 f"arXiv returned {parsed_base}, not the requested {expected_base}"
@@ -246,6 +256,10 @@ class ArxivAdapter(LiveRightsRecorder, BaseAdapter):
             },
         )
         entries = self._entries(response.body)
+        for entry in entries:
+            self.record_live_rights(
+                f"{entry.base_id}{entry.version}", checked_at=self._rights_checked_at
+            )
         next_cursor = str(start + PAGE_SIZE) if len(entries) == PAGE_SIZE else None
         digest = hashlib.sha256(response.body).hexdigest()
         self._record_fetch(response.body, digest, next_cursor)

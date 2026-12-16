@@ -9,7 +9,7 @@ import respx
 
 from app.domain.errors import RightsDenied
 from app.domain.types import RightsDecision, RightsUse
-from app.ingest.arxiv import ArxivAdapter
+from app.ingest.arxiv import ArxivAdapter, parse_identifier
 from app.ingest.http import LiveSourceSettings, PermissionDenied
 from app.ingest.http_client import HttpxFetcher
 from app.ingest.retry import VersionUnavailableError
@@ -33,6 +33,12 @@ ENTRY_B = (
     "<published>2024-03-04T00:00:00Z</published><updated>2024-03-04T00:00:00Z</updated>"
     "<title>B</title><summary>s</summary><author><name>B. Ortiz</name></author>"
     '<link href="http://arxiv.org/abs/2401.05678v1" rel="alternate"/></entry>'
+)
+ENTRY_LEGACY = (
+    "<entry><id>http://arxiv.org/abs/hep-th/9901001v1</id>"
+    "<published>1999-01-01T00:00:00Z</published><updated>1999-01-02T00:00:00Z</updated>"
+    "<title>Old paper</title><summary>s</summary><author><name>Old Author</name></author>"
+    '<link href="http://arxiv.org/abs/hep-th/9901001v1" rel="alternate"/></entry>'
 )
 
 
@@ -188,3 +194,56 @@ async def test_live_fetch_records_per_artefact_rights() -> None:
     assert adapter.rights_for("2401.01234v1") == records
     with pytest.raises(RightsDenied):
         require_right(records, RightsUse.MODEL_PROCESSING)
+
+
+def test_legacy_identifiers_keep_the_archive_prefix_and_version() -> None:
+    assert parse_identifier("hep-th/9901001v2") == ("hep-th/9901001", "v2")
+    assert parse_identifier("math.GT/0309136") == ("math.GT/0309136", None)
+
+
+@respx.mock
+async def test_live_discover_parses_legacy_style_ids() -> None:
+    respx.get(API).mock(
+        return_value=httpx.Response(200, content=_feed(ENTRY_LEGACY, ENTRY_A))
+    )
+    adapter = _adapter(query="old papers")
+
+    page = await adapter.discover()
+
+    assert page.external_ids == ("hep-th/9901001", "2401.01234")
+
+
+@respx.mock
+async def test_live_fetch_version_for_a_legacy_id_requests_the_full_id() -> None:
+    route = respx.get(API).mock(return_value=httpx.Response(200, content=_feed(ENTRY_LEGACY)))
+    adapter = _adapter()
+
+    raw = await adapter.fetch_version("hep-th/9901001", "v1")
+
+    assert route.calls[0].request.url.params["id_list"] == "hep-th/9901001v1"
+    assert raw.external_id == "hep-th/9901001"
+    assert raw.revision == "v1"
+
+
+@respx.mock
+async def test_live_discovery_records_rights_for_each_listed_artefact() -> None:
+    respx.get(API).mock(return_value=httpx.Response(200, content=_feed(ENTRY_A, ENTRY_B)))
+    matrix = RightsMatrix()
+    settings = LiveSourceSettings()
+    adapter = ArxivAdapter(
+        None,
+        fetcher=HttpxFetcher(settings, sleep=lambda _: None),
+        settings=settings,
+        rights=matrix,
+        query="sparse routing",
+        rights_checked_at=CHECKED,
+    )
+
+    await adapter.discover()
+
+    assert matrix.decision("2401.01234v1", RightsUse.METADATA_INDEXING) is (
+        RightsDecision.ALLOWED
+    )
+    assert matrix.decision("2401.05678v1", RightsUse.MODEL_PROCESSING) is (
+        RightsDecision.UNKNOWN
+    )
